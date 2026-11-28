@@ -1,0 +1,5 @@
+convs on GNA: 55 of 56, dependency levels: 55, frames: 16
+hybrid vs float model output: SNR 53.4 dB
+SI-SDR vs clean speech (lag 640): noisy input -21.01 dB | float model 16.59 dB | hybrid 16.60 dB
+float CPU model: 9.5 ms/frame (median)
+hybrid: GNA conv time 66.8 ms/frame, CPU non-conv 549.5 ms/frame in 56 passes (graph re-run per level; real pipeline would run the CPU part once)
