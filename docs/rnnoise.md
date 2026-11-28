@@ -1,0 +1,6 @@
+# RNNoise on GNA: what could move
+
+Current xiph/rnnoise architecture (torch/rnnoise/rnnoise.py): input 65 -> Conv1d(65,128,k=3) -> Conv1d(128,256,k=3) -> 3 x GRU(256) -> Dense(1024,32) + VAD Dense(1024,1); one 10 ms frame, 100 frames/s.
+Dense MACs per frame: conv1 25k, conv2 98k, GRUs 3 x ~393k (before sparsification), outputs 34k => ~1.4 MMAC/frame = 0.14 GMAC/s (the classic 2018 model in older plugin builds is ~100x smaller).
+Mapping to GNA ops: conv1/conv2 -> 2D conv with H=1 (supported); dense_out/vad_dense -> FullyConnectedAffine (supported); GRU matrix-vector products (W_ih, W_hh, 6 per frame... 9 incl. all gates) -> FullyConnectedAffine; the gating (sigmoid, tanh, elementwise products of two runtime tensors) cannot run on GNA (no runtime x runtime multiply; the Recurrent op is an Elman RNN) and stays on the CPU.
+Why it is not worth it: ~85% of the work is in the GRUs, whose gate math stays on the CPU, and a GNA round trip costs ~90 us of request time plus CPU time for enqueue/wait; ~10 requests per 10 ms frame would cost the CPU about as much as the ~0.2 ms of multiply-adds it saves. RNNoise already costs about 1% of one core. The Intel model (484 MMAC per 128 ms frame = 3.8 GMAC/s, 98% convolutions) is where GNA helps.
