@@ -1,0 +1,7 @@
+# Quantization scales, end-to-end hybrid (55 convs on GNA), 16 frames, SNR of hybrid output vs float model output
+calibration: 3 speakers (5895, 5694, 3000), 12 frames each, margins XM=6 (inputs) YM=4 (accumulator)
+test speaker 84    : per-layer scales 53.7 dB | per-channel scales 57.5 dB   (SI-SDR vs clean: float 16.59, hybrid 16.60 / 16.59)
+test speaker 7850  : per-layer scales 56.9 dB | per-channel scales 61.2 dB   (SI-SDR vs clean: float 16.56, hybrid 16.56 / 16.55)
+single-speaker calibration (5895): margin matters a lot, per-channel XM=2.5: 49.6, 4: 59.9 (s_84) / 46.6 (s_7850), 6: 59.0 (s_7850), 8: 56.3 (s_84)
+-> per-channel (per input channel activation scale compensated in the weights, per output filter weight scale, accumulator budget from calibrated output range)
+   gives about +4 dB, but only with wide headroom (x6) and calibration over several speakers; narrow margins clip outliers and lose 10-15 dB.
