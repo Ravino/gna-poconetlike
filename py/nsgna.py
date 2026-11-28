@@ -43,11 +43,25 @@ class FloatModel:
         return res[self.cm.outputs[self.out_names.index("output")]].ravel().copy(), res
 
 def calibrate(core, names, audio):
-    fm = FloatModel(core, extra_outputs=names); xmax = np.zeros(len(names))
+    """Per conv: per-input-channel max|x| (xc) and per-output-channel max|y| (yf) over the calibration frames."""
+    fm = FloatModel(core, extra_outputs=None); ops = fm.ops
+    m = core.read_model("m.xml", "m.bin"); o2 = {o.get_friendly_name(): o for o in m.get_ordered_ops()}
+    m.add_outputs([o2[n].input_value(0) for n in names] + [o2[n].output(0) for n in names])
+    cm = core.compile_model(m, "CPU"); rq = cm.create_infer_request(); n_orig = len(m.outputs) - 2 * len(names)
+    in_names = [[nm for nm in i.get_names()][0] for i in cm.inputs]; out_names = [[nm for nm in o.get_names()][0] for o in cm.outputs[:n_orig]]
+    st = [(i, out_names.index(n.replace("inp_", "out_"))) for i, n in enumerate(in_names) if n.startswith("inp_state")]
+    states = {i: np.zeros(list(cm.inputs[i].shape), np.float32) for i, _ in st}
+    xc = [None] * len(names); yf = [None] * len(names)
     for f in range(len(audio) // 2048):
-        _, res = fm.frame(audio[f * 2048:(f + 1) * 2048])
-        for k in range(len(names)): xmax[k] = max(xmax[k], float(np.abs(res[fm.cm.outputs[fm.n_orig + k]]).max()))
-    return xmax
+        feed = {cm.inputs[in_names.index("input")]: audio[f * 2048:(f + 1) * 2048][None]}
+        for i, v in states.items(): feed[cm.inputs[i]] = v
+        res = rq.infer(feed)
+        for i, o in st: states[i] = res[cm.outputs[o]]
+        for k in range(len(names)):
+            X = res[cm.outputs[n_orig + k]]; Y = res[cm.outputs[n_orig + len(names) + k]]
+            mx = np.abs(X).max(axis=(0, 2, 3)); my = np.abs(Y).max(axis=(0, 2, 3))
+            xc[k] = mx if xc[k] is None else np.maximum(xc[k], mx); yf[k] = my if yf[k] is None else np.maximum(yf[k], my)
+    return xc, yf
 
 def load_gnahost():
     path = os.path.abspath(os.environ.get("GNAHOST") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "libgnahost.so"))
@@ -58,22 +72,31 @@ def load_gnahost():
     return gh
 
 class GnaConv:
-    """One Convolution on GNA: int16 input/weights, int32 accumulators dequantized to float (no bias, no activation)."""
-    def __init__(self, gh, conv, xmax):
+    """One Convolution on GNA: int16 input/weights, int32 accumulators dequantized to float (no bias, no activation).
+    Scales: per input channel (activations use the full int16 range, compensated in the weights) and per output
+    filter (weights use the full int16 range); the accumulator budget comes from the calibrated output range."""
+    def __init__(self, gh, conv, xc, yf, perchannel=True):
         self.gh = gh; W = const_data(conv.input_value(1).get_node()); F, C, KH, KW = W.shape
         X = list(conv.input(0).get_shape()); self.H, self.Wd = X[2], X[3]; a = conv.get_attributes(); SH, SW = a["strides"]; PH, PW = a["pads_begin"]
         self.C, self.F = C, F; self.Cp = (C + 7) // 8 * 8; O = list(conv.get_output_shape(0)); self.OH, self.OW = O[2], O[3]
-        Wp = np.zeros((F, self.Cp, KH, KW), np.float32); Wp[:, :C] = W
-        self.sx = 2 ** 14 / (max(xmax, 1e-9) * 1.2); wsum = np.abs(W).reshape(F, -1).sum(1).max()
-        self.sw = min(32767 / np.abs(W).max(), 2 ** 30 / (wsum * 2 ** 14 * 1.2))
-        wq = np.clip(np.round(Wp * self.sw), -32768, 32767).astype(np.int16); wn = np.ascontiguousarray(wq.transpose(0, 2, 3, 1))
+        if perchannel:
+            XM = float(os.environ.get("XMARGIN", "6")); sxc = 2 ** 15 / (np.maximum(xc, 1e-9) * XM)       # per input channel, XM x headroom over the calibrated max
+        else:
+            sxc = np.full(C, 2 ** 14 / (max(float(xc.max()), 1e-9) * 1.2))
+        V = W / sxc.reshape(1, C, 1, 1)                                                   # weights compensate the input scales
+        swf = 32767 / np.maximum(np.abs(V).reshape(F, -1).max(1), 1e-30)                  # per output filter: full int16 range
+        YM = float(os.environ.get("YMARGIN", "4")); swf = np.minimum(swf, 2 ** 30 / (np.maximum(yf, 1e-9) * YM)) if perchannel else np.minimum(swf, np.full(F, 2 ** 30 / (np.abs(V).reshape(F, -1).sum(1).max() * 2 ** 14 * 1.2)))
+        if not perchannel: swf = np.full(F, float(swf.min()))
+        Vq = np.clip(np.round(V * swf.reshape(F, 1, 1, 1)), -32768, 32767).astype(np.int16)
+        Wp = np.zeros((F, self.Cp, KH, KW), np.int16); Wp[:, :C] = Vq; wn = np.ascontiguousarray(Wp.transpose(0, 2, 3, 1))
+        self.sxc = np.ones(self.Cp, np.float32); self.sxc[:C] = sxc; self.swf = swf.astype(np.float32)
         self.id = gh.gh_layer(self.H, self.Wd, self.Cp, F, KH, KW, SH, SW, PH, PW, wn.ctypes.data_as(ctypes.c_void_p))
         if self.id < 0: sys.exit(f"layer {conv.get_friendly_name()} create failed {self.id}")
         self.xp = np.zeros((1, self.Cp, self.H, self.Wd), np.float32); self.out = np.empty(self.OH * self.OW * F, np.int32); self.us = 0.0
     def __call__(self, X):
         self.xp[:, :self.C] = X
-        xq = np.ascontiguousarray(np.clip(np.round(self.xp * self.sx), -32768, 32767).astype(np.int16).transpose(0, 2, 3, 1))
+        xq = np.ascontiguousarray(np.clip(np.round(self.xp * self.sxc.reshape(1, -1, 1, 1)), -32768, 32767).astype(np.int16).transpose(0, 2, 3, 1))
         r = self.gh.gh_run(self.id, xq.ctypes.data_as(ctypes.c_void_p), self.out.ctypes.data_as(ctypes.c_void_p))
         if r: sys.exit(f"gna_run failed {r}")
         self.us = self.gh.gh_last_us()
-        return self.out.reshape(self.OH, self.OW, self.F).transpose(2, 0, 1)[None].astype(np.float32) / (self.sx * self.sw)
+        return self.out.reshape(self.OH, self.OW, self.F).transpose(2, 0, 1)[None].astype(np.float32) / self.swf.reshape(1, -1, 1, 1)
