@@ -45,7 +45,7 @@ for k,name in enumerate(LAYERS):
     xq=np.clip(np.round(Xp*sx),-32768,32767).astype(np.int16); wq=np.clip(np.round(Wp*sw),-32768,32767).astype(np.int16)
     xq.transpose(0,2,3,1).copy().tofile("ain.bin"); wq.transpose(0,2,3,1).copy().tofile("aw.bin"); bq.astype(np.int32).tofile("ab.bin")
     mm=so/(sx*sw)
-    r=subprocess.run(["./gna_conv_act",str(H),str(Wd),str(Cp),str(F),"1","0","ain.bin","aw.bin","ab.bin","%.12g"%float(mm),"aout.bin"],capture_output=True,text=True,env={**os.environ,"LD_LIBRARY_PATH":LIB})
+    r=subprocess.run(["./gna_conv_act",str(H),str(Wd),str(Cp),str(F),"1","0","ain.bin","aw.bin","ab.bin","%.12g"%float(mm),str(int(max(-2**30,np.floor((Y+b.reshape(1,-1,1,1)).min()*sx*sw*1.1)))),"aout.bin"],capture_output=True,text=True,env={**os.environ,"LD_LIBRARY_PATH":LIB})
     if r.returncode: print(f"{name}: C={C}->{Cp} F={F}: GNA FAIL {r.stderr.strip()[:120]}"); continue
     OH,OW=Z.shape[2],Z.shape[3]
     o=np.fromfile("aout.bin",np.int16).reshape(OH,OW,F).transpose(2,0,1)[None].astype(np.float64)/so
