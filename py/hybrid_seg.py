@@ -67,9 +67,9 @@ def build_segment(s):
     return cm, cm.create_infer_request(), ek, outs_keys
 segs = {s: build_segment(s) for s in sorted(seg_nodes) if need[s] or True}
 # ---- audio, calibration, GNA layers
-clean, xin = ng.load_audio(sys.argv[1], FR); _, xcal = ng.load_audio(sys.argv[2], 12)
-xmax = ng.calibrate(core, gname, xcal); gh = ng.load_gnahost()
-layers = [ng.GnaConv(gh, c, xmax[k]) for k, c in enumerate(G)]
+clean, xin = ng.load_audio(sys.argv[1], FR); xcal = np.concatenate([ng.load_audio(pth, 12)[1] for pth in sys.argv[2].split(',')])   # calibration: comma-separated files
+xc, yf = ng.calibrate(core, gname, xcal); gh = ng.load_gnahost(); PERCH = os.environ.get("PERCH", "1") != "0"
+layers = [ng.GnaConv(gh, c, xc[k], yf[k], PERCH) for k, c in enumerate(G)]
 lvl_convs = collections.defaultdict(list)
 for k, n in enumerate(gname): lvl_convs[lvl[n]].append(k)
 # ---- model parameters / results mapping
@@ -108,7 +108,7 @@ for f in range(len(xin) // 2048):
     yh.append(hybrid_frame(x, states, timing))
 yh = np.concatenate(yh); yref = np.concatenate(yref); lag = ng.best_lag(yref, clean[:len(yref)]); skip = 4 * 2048
 e1, r1 = ng.aligned(yref, clean, lag); e2, r2 = ng.aligned(yh, clean, lag)
-print(f"segments: {len(segs)} CPU segments, {len(G)} convs on GNA, levels {maxlvl}, frames {len(xin) // 2048}, CPU threads {THREADS or 'default'}")
+print(f"scales: {'per-channel' if PERCH else 'per-layer'}"); print(f"segments: {len(segs)} CPU segments, {len(G)} convs on GNA, levels {maxlvl}, frames {len(xin) // 2048}, CPU threads {THREADS or 'default'}")
 print(f"hybrid vs float output SNR {ng.snr(yref[skip:], yh[skip:]):.1f} dB | SI-SDR vs clean: float {ng.sisdr(e1[skip:], r1[skip:]):.2f} dB, hybrid {ng.sisdr(e2[skip:], r2[skip:]):.2f} dB")
 tc = np.median([t[0] for t in timing]) * 1e3; tg = np.median([t[1] for t in timing]) * 1e3
 print(f"per frame (128 ms budget): float CPU model {np.median(tf) * 1e3:.1f} ms | hybrid {tc + tg:.1f} ms = CPU segments {tc:.1f} + GNA convs {tg:.1f} (GNA request time {sum(l.us for l in layers) / 1e3:.1f} ms)")
