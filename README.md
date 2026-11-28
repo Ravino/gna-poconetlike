@@ -20,6 +20,15 @@ scripts/build_libgna_act.sh           # build/libgna-act (libgna + activation-se
 ln -sf ../data/model/m.xml work/m.xml; ln -sf ../data/model/m.bin work/m.bin; ln -sf ../build/gna_conv_act work/gna_conv_act
 ```
 
+## C++ runtime (no Python at run time)
+```
+python ../py/export_bundle.py ../build/bundle ../data/speech/s_5895.f32,../data/speech/s_5694.f32,../data/speech/s_3000.f32   # from work/
+../build/nspipe hybrid ../build/bundle in.f32 out.f32 [threads] [paced_seconds]
+../build/nspipe float m.xml in.f32 out.f32 [threads] [paced_seconds]
+python ../py/power_nspipe.py 15 4      # RAPL power, real-time pacing
+```
+Build: `OV=~/venvs/openvino-npu/lib/python3.12/site-packages/openvino; g++ -O3 -march=native -std=c++17 src/nspipe.cpp -I$OV/include -I/usr/local/include/gna -L$OV/libs -l:libopenvino.so.2641 -L/usr/local/lib -lgna -Wl,-rpath,$OV/libs -Wl,-rpath,/usr/local/lib -o build/nspipe`
+
 ## Runs (from `work/`)
 ```
 GNA_LIB=$PWD/../build/libgna-act python ../py/all_convs.py ../data/speech/s_84.f32            # every conv on GNA, int16, SNR + time
