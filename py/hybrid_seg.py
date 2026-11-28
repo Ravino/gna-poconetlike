@@ -60,6 +60,7 @@ def build_segment(s):
     extra = [o.output(0) for o in bn.values() if o.get_type_name() == "MatMul" and (o.get_friendly_name(), 0) not in need[s] and any(o is x for x in [bn[n.get_friendly_name()] for n in seg_nodes[s]])]
     mdl = ov.Model(outs + extra, Ps, name="seg%d" % s)
     cfg = {"INFERENCE_NUM_THREADS": THREADS} if THREADS else {}
+    if os.environ.get("PROFILE"): cfg["PERF_COUNT"] = True
     try: cm = core.compile_model(mdl, "CPU", cfg)
     except RuntimeError as e:
         kinds = sorted(set(o.get_type_name() for o in mdl.get_ordered_ops()))
@@ -112,6 +113,15 @@ print(f"scales: {'per-channel' if PERCH else 'per-layer'}"); print(f"segments: {
 print(f"hybrid vs float output SNR {ng.snr(yref[skip:], yh[skip:]):.1f} dB | SI-SDR vs clean: float {ng.sisdr(e1[skip:], r1[skip:]):.2f} dB, hybrid {ng.sisdr(e2[skip:], r2[skip:]):.2f} dB")
 tc = np.median([t[0] for t in timing]) * 1e3; tg = np.median([t[1] for t in timing]) * 1e3
 print(f"per frame (128 ms budget): float CPU model {np.median(tf) * 1e3:.1f} ms | hybrid {tc + tg:.1f} ms = CPU segments {tc:.1f} + GNA convs {tg:.1f} (GNA request time {sum(l.us for l in layers) / 1e3:.1f} ms)")
+if os.environ.get("PROFILE"):
+    agg = collections.Counter(); cnt = collections.Counter()
+    st3 = {pn: np.zeros_like(v) for pn, v in states.items()}
+    for s_, (cm_, rq_, _, _) in segs.items(): rq_.get_profiling_info()
+    for f in range(4): hybrid_frame(xin[f * 2048:(f + 1) * 2048], st3)
+    agg.clear()
+    for s_, (cm_, rq_, _, _) in segs.items():
+        for pi in rq_.get_profiling_info(): agg[pi.node_type] += pi.real_time.total_seconds() * 1e3 / 4; cnt[pi.node_type] += 1
+    print("CPU time per frame by op kind (ms, mean over 4 frames, %d ops profiled):" % sum(cnt.values()), ", ".join("%s %.2f" % kv for kv in agg.most_common(10)))
 # ---- paced power (real-time: one frame every 128 ms)
 if PSEC > 0:
     RAPL = "/sys/class/powercap/intel-rapl:0/energy_uj"
