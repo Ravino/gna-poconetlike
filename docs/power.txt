@@ -1,0 +1,10 @@
+# C++ runtime (nspipe), real-time power, speaker 84 + 5 dB noise, 16 frames cycled at 1 frame / 128 ms
+# 4 rounds x 15 s per mode, each mode bracketed by idle segments (neighbouring idle subtracted); other background services were left running
+idle package power: median 20.2 W (min 15.6, max 23.3) over 20 segments of 15 s
+float, CPU threads default    : + 3.70 W over neighbouring idle (min 3.29, max 4.66) -> 0.473 J/frame
+float, CPU threads 2          : + 2.86 W over neighbouring idle (min -1.18, max 6.11) -> 0.366 J/frame
+hybrid, CPU threads default   : + 1.99 W over neighbouring idle (min 1.07, max 5.75) -> 0.255 J/frame
+hybrid, CPU threads 2         : + 2.26 W over neighbouring idle (min 0.35, max 16.84) -> 0.290 J/frame
+
+# frame time (nspipe, speaker 84): float 10.1 ms median; hybrid 58.0 ms = CPU segments 9.2 + GNA convs 47.4 (quantize + request + dequantize)
+# accuracy: C++ hybrid vs C++ float SNR 57.4 dB; SI-SDR vs clean 16.59 dB (both)
