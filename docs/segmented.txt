@@ -1,0 +1,14 @@
+# hybrid_seg.py, speaker 84 + 5 dB noise, 16 frames; calibration speaker 5895
+## CPU threads default
+segments: 56 CPU segments, 55 convs on GNA, levels 55, frames 16, CPU threads default
+hybrid vs float output SNR 53.4 dB | SI-SDR vs clean: float 16.59 dB, hybrid 16.60 dB
+per frame (128 ms budget): float CPU model 13.4 ms | hybrid 67.2 ms = CPU segments 14.8 + GNA convs 52.3 (GNA request time 38.4 ms)
+paced real-time power (pkg, median of 3x20s): idle 17.7 W | float CPU model 24.3 W (+6.6) | hybrid 21.9 W (+4.2)
+energy per frame over idle: float 0.85 J | hybrid 0.54 J
+
+## CPU segments on 2 threads (float reference keeps default threads)
+segments: 56 CPU segments, 55 convs on GNA, levels 55, frames 16, CPU threads 2
+hybrid vs float output SNR 53.4 dB | SI-SDR vs clean: float 16.59 dB, hybrid 16.60 dB
+per frame (128 ms budget): float CPU model 12.7 ms | hybrid 68.3 ms = CPU segments 14.6 + GNA convs 53.7 (GNA request time 42.7 ms)
+paced real-time power (pkg, median of 3x20s): idle 21.5 W | float CPU model 27.2 W (+5.7) | hybrid 22.8 W (+1.3)
+energy per frame over idle: float 0.72 J | hybrid 0.16 J
