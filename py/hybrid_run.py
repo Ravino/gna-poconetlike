@@ -54,7 +54,15 @@ for c in G:
 outs=[r.input_value(0) for r in m2.get_results()]+[c.input_value(0) for c in G]
 m2n=ov.Model(outs,m2.get_parameters()+Ps); cm2=core.compile_model(m2n,"CPU"); rq2=cm2.create_infer_request()
 # ---- GNA layers
-gh=ctypes.CDLL(os.environ.get("GNAHOST","/tmp/libgnahost.so")); gh.gh_last_us.restype=ctypes.c_double
+def load_gnahost():
+    # default: build/libgnahost.so inside the project (make); GNAHOST may override. Refuse files that another user
+    # owns or that are group/world-writable (the library runs with this process's privileges).
+    path=os.path.abspath(os.environ.get("GNAHOST") or os.path.join(os.path.dirname(os.path.abspath(__file__)),"..","build","libgnahost.so"))
+    st=os.stat(path)
+    if st.st_uid!=os.getuid() or (st.st_mode & 0o022):
+        sys.exit(f"refusing to load {path}: must be owned by the current user and not group/world-writable")
+    return ctypes.CDLL(path)
+gh=load_gnahost(); gh.gh_last_us.restype=ctypes.c_double
 assert gh.gh_open()==0, "gna open failed"
 class L: pass
 layers=[]
