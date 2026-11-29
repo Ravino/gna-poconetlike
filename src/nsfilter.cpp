@@ -1,5 +1,5 @@
 // nsfilter: PipeWire filter node (mono in, mono out) that runs the Intel noise-suppression network on CPU+GNA.
-//   nsfilter --bundle DIR [--rate 48000] [--threads N] [--name NAME] [--target NODE] [--latency-ms 320] [--agc-target-db -30] [--max-gain-db 15] [--dry-db -12] [--no-agc]
+//   nsfilter --bundle DIR [--rate 48000] [--threads N] [--name NAME] [--target NODE] [--latency-ms 320] [--agc-target-db -30] [--max-gain-db 15] [--dry-db -100] [--agc]
 //   nsfilter --bundle DIR --file in.f32 out.f32 [--rate 48000]      (offline test, no PipeWire; in.f32 is at --rate)
 // The model works at 16 kHz in 2048-sample frames, so the graph rate must be an integer multiple of 16000
 // (48000 by default). A slow makeup gain (AGC, target RMS -30 dBFS, up to +15 dB, soft limiter) restores the level the model removes;
@@ -50,7 +50,7 @@ struct Interpolator {
 struct Pipeline {
   int R; HybridEngine eng; Decimator dec; Interpolator itp; Ring rin, rout; std::atomic<bool> run{true}; std::thread th;
   std::atomic<long> underruns{0}, overruns{0}, frames{0}; std::atomic<double> last_ms{0}; std::vector<float> scratch;
-  double agc_target_db=-30, agc_max_db=15; bool agc=true; double gain=1.0; std::atomic<long> skipped{0}; double dry_db=-12; float dry_tail[640]={0};
+  double agc_target_db=-30, agc_max_db=15; bool agc=false; double gain=1.0; std::atomic<long> skipped{0}; double dry_db=-100; float dry_tail[640]={0};
   Pipeline(int r,size_t out_cap):R(r),dec(r),itp(r),rin(1<<17),rout(out_cap),scratch(16384){}
   // realtime side: n samples in, n samples out (silence while the pipeline has nothing yet)
   void block(const float* in,float* out,size_t n){
@@ -89,10 +89,10 @@ static const pw_filter_events fev=[]{ pw_filter_events e{}; e.version=PW_VERSION
 static void on_signal(void* d,int){ pw_main_loop_quit(((App*)d)->loop); }
 
 int main(int argc,char** argv){
-  std::string bundle,name="gna-denoise",target,fin,fout; int rate=48000,threads=0; double latency=320; bool file=false, agc_on=true; double agc_t=-30, agc_m=15, dry=-12;
+  std::string bundle,name="gna-denoise",target,fin,fout; int rate=48000,threads=0; double latency=320; bool file=false, agc_on=false; double agc_t=-30, agc_m=15, dry=-100;
   for(int i=1;i<argc;i++){ std::string a=argv[i]; auto nx=[&]{ if(i+1>=argc){ fprintf(stderr,"missing value for %s\n",a.c_str()); exit(1);} return std::string(argv[++i]); };
     if(a=="--bundle") bundle=nx(); else if(a=="--rate") rate=atoi(nx().c_str()); else if(a=="--threads") threads=atoi(nx().c_str()); else if(a=="--name") name=nx();
-    else if(a=="--target") target=nx(); else if(a=="--latency-ms") latency=atof(nx().c_str()); else if(a=="--agc-target-db") agc_t=atof(nx().c_str()); else if(a=="--max-gain-db") agc_m=atof(nx().c_str()); else if(a=="--dry-db") dry=atof(nx().c_str()); else if(a=="--no-agc") agc_on=false; else if(a=="--file"){ file=true; fin=nx(); fout=nx(); }
+    else if(a=="--target") target=nx(); else if(a=="--latency-ms") latency=atof(nx().c_str()); else if(a=="--agc-target-db") agc_t=atof(nx().c_str()); else if(a=="--max-gain-db") agc_m=atof(nx().c_str()); else if(a=="--dry-db") dry=atof(nx().c_str()); else if(a=="--agc") agc_on=true; else if(a=="--file"){ file=true; fin=nx(); fout=nx(); }
     else { fprintf(stderr,"unknown option %s\n",a.c_str()); return 1; } }
   if(bundle.empty()||rate<16000||rate%16000){ fprintf(stderr,"usage: nsfilter --bundle DIR [--rate N*16000] [--threads N] [--name NAME] [--target NODE] [--latency-ms MS] | --file in.f32 out.f32\n"); return 1; }
   int R=rate/16000; size_t prefill=(size_t)(latency*1e-3*rate);
