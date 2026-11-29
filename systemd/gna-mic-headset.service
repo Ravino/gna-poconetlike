@@ -1,0 +1,14 @@
+[Unit]
+Description=Virtual microphone for GNA noise suppression: Headset microphone
+After=gna-denoise-headset.service
+Requires=gna-denoise-headset.service
+PartOf=gna-denoise-headset.service
+
+[Service]
+ExecStartPre=/bin/sleep 6
+ExecStart=/usr/bin/pw-loopback -n gna-mic-headset --capture-props='{ node.name=gna-mic-headset-in node.autoconnect=false node.passive=true stream.dont-remix=true }' --playback-props='{ node.name=gna_mic_headset node.description="Headset microphone (GNA denoise)" media.class=Audio/Source }'
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
