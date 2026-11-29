@@ -65,3 +65,8 @@ Makeup gain and idle: the network lowers speech by about 8-10 dB (same in the fl
 after it (`--agc-target-db -30`, `--max-gain-db 15`, soft limiter at 0.8..1.0, `--no-agc` to disable). On 60 s of real
 speech it adds +7.2 dB on speech windows. Frames of digital silence skip the network. Default cushion is now 320 ms
 (`--latency-ms`), up from 240 ms, to ride out CPU scheduling spikes.
+
+Dry path: the network also removes quiet speech, so nsfilter adds the original signal back at `--dry-db` (default -12 dB),
+aligned by the model delay. On a 5-minute recording this cut the loss on quiet windows from -15 dB to -8 dB and on the
+loudest (transient) windows from -53 dB to -12 dB. `--dry-db -100` turns it off. Pre-gain on the input did not change what
+the model keeps (checked with +6/+12/+18 dB), so there is none.
