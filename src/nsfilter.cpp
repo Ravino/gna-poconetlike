@@ -1,0 +1,108 @@
+// nsfilter: PipeWire filter node (mono in, mono out) that runs the Intel noise-suppression network on CPU+GNA.
+//   nsfilter --bundle DIR [--rate 48000] [--threads N] [--name NAME] [--target NODE] [--latency-ms 240]
+//   nsfilter --bundle DIR --file in.f32 out.f32 [--rate 48000]      (offline test, no PipeWire; in.f32 is at --rate)
+// The model works at 16 kHz in 2048-sample frames, so the graph rate must be an integer multiple of 16000
+// (48000 by default). Inference runs on a worker thread; the realtime callback only resamples and moves samples
+// through lock-free rings. Without --target the node is not linked automatically (route it with wpctl/pw-link).
+#include "nsengine.h"
+#include <atomic>
+#include <csignal>
+#include <pipewire/pipewire.h>
+#include <pipewire/filter.h>
+#include <spa/param/audio/format-utils.h>
+
+// ---------- single-producer single-consumer float ring
+struct Ring {
+  std::vector<float> b; size_t mask; std::atomic<size_t> head{0}, tail{0};
+  explicit Ring(size_t cap){ size_t n=1; while(n<cap) n<<=1; b.assign(n,0.f); mask=n-1; }
+  size_t size() const { return head.load(std::memory_order_acquire)-tail.load(std::memory_order_acquire); }
+  size_t space() const { return b.size()-size(); }
+  size_t push(const float* x,size_t n){ n=std::min(n,space()); size_t h=head.load(std::memory_order_relaxed); for(size_t i=0;i<n;i++) b[(h+i)&mask]=x[i]; head.store(h+n,std::memory_order_release); return n; }
+  size_t pop(float* y,size_t n){ n=std::min(n,size()); size_t t=tail.load(std::memory_order_relaxed); for(size_t i=0;i<n;i++) y[i]=b[(t+i)&mask]; tail.store(t+n,std::memory_order_release); return n; }
+};
+
+// ---------- windowed-sinc lowpass shared by the decimator and the interpolator
+static std::vector<float> design_lowpass(int R){
+  const int N=64*R+1, M=N/2; const double fc=7000.0/(16000.0*R); std::vector<double> h(N); double s=0;
+  for(int k=0;k<N;k++){ double x=k-M, sinc=x==0?2*fc:sin(2*M_PI*fc*x)/(M_PI*x); double w=0.42-0.5*cos(2*M_PI*k/(N-1))+0.08*cos(4*M_PI*k/(N-1)); h[k]=sinc*w; s+=h[k]; }
+  std::vector<float> o(N); for(int k=0;k<N;k++) o[k]=(float)(h[k]/s); return o; }
+
+struct Decimator {
+  int R; std::vector<float> h, hist, buf; int phase=0;
+  explicit Decimator(int r):R(r),h(design_lowpass(r)),hist(h.size()-1,0.f),buf(h.size()+16384){}
+  // returns number of output samples written (n/R, +-1 depending on phase)
+  size_t run(const float* in,size_t n,float* out){
+    const size_t T=h.size(); if(buf.size()<hist.size()+n) buf.resize(hist.size()+n); memcpy(buf.data(),hist.data(),hist.size()*4); memcpy(buf.data()+hist.size(),in,n*4); size_t no=0;
+    for(size_t i=0;i<n;i++){ if(phase==0){ float y=0; const float* p=buf.data()+i+T-1; for(size_t k=0;k<T;k++) y+=h[k]*p[-(ptrdiff_t)k]; out[no++]=y; phase=R; } phase--; }
+    memcpy(hist.data(),buf.data()+n,hist.size()*4); return no; }
+};
+struct Interpolator {
+  int R; std::vector<float> h, hist; // hist: previous input samples, newest last
+  explicit Interpolator(int r):R(r),h(design_lowpass(r)),hist((h.size()+r-1)/r,0.f){}
+  void run(const float* in,size_t n,float* out){ // writes n*R samples
+    const size_t L=hist.size(); std::vector<float> buf(L+n); memcpy(buf.data(),hist.data(),L*4); memcpy(buf.data()+L,in,n*4);
+    for(size_t i=0;i<n;i++) for(int r=0;r<R;r++){ float y=0; for(size_t j=0;j<L;j++){ size_t k=j*R+r; if(k<h.size()) y+=h[k]*buf[i+L-j]; } out[i*R+r]=y*R; }
+    memcpy(hist.data(),buf.data()+n,L*4); }
+};
+
+// ---------- denoising pipeline: graph-rate samples in -> graph-rate samples out
+struct Pipeline {
+  int R; HybridEngine eng; Decimator dec; Interpolator itp; Ring rin, rout; std::atomic<bool> run{true}; std::thread th;
+  std::atomic<long> underruns{0}, overruns{0}, frames{0}; std::atomic<double> last_ms{0}; std::vector<float> scratch;
+  Pipeline(int r,size_t out_cap):R(r),dec(r),itp(r),rin(1<<17),rout(out_cap),scratch(16384){}
+  // realtime side: n samples in, n samples out (silence while the pipeline has nothing yet)
+  void block(const float* in,float* out,size_t n){
+    std::vector<float>& tmp=scratch; if(tmp.size()<n) tmp.resize(n); size_t m=dec.run(in,n,tmp.data()); if(rin.push(tmp.data(),m)<m) overruns++;
+    size_t got=rout.pop(out,n); if(got<n){ memset(out+got,0,(n-got)*4); underruns++; } }
+  // worker side: process one frame if enough input is queued
+  bool step(){
+    if(rin.size()<(size_t)FRAME_SAMPLES) return false; float x[FRAME_SAMPLES], y[FRAME_SAMPLES]; rin.pop(x,FRAME_SAMPLES);
+    double t0=now_ms(); eng.process(x,y); last_ms=now_ms()-t0; frames++;
+    std::vector<float> up((size_t)FRAME_SAMPLES*R); itp.run(y,FRAME_SAMPLES,up.data()); if(rout.push(up.data(),up.size())<up.size()) overruns++; return true; }
+  void start(){ th=std::thread([this]{ while(run){ if(!step()) std::this_thread::sleep_for(std::chrono::milliseconds(2)); } }); }
+  void stop(){ run=false; if(th.joinable()) th.join(); }
+};
+
+// ---------- PipeWire glue
+struct Port {};
+struct App { pw_main_loop* loop; pw_filter* filter; Port *pin,*pout; Pipeline* pl; int rate; std::atomic<long> bad_rate{0}; };
+static void on_process(void* d, spa_io_position* pos){
+  App* a=(App*)d; uint32_t n=pos->clock.duration; float* in=(float*)pw_filter_get_dsp_buffer(a->pin,n); float* out=(float*)pw_filter_get_dsp_buffer(a->pout,n);
+  if(!out) return; if((int)pos->clock.rate.denom!=a->rate){ memset(out,0,n*4); a->bad_rate++; return; }
+  static const std::vector<float> zeros(16384,0.f); if(n>zeros.size()){ memset(out,0,n*4); return; }
+  a->pl->block(in?in:zeros.data(),out,n); } // unconnected input counts as silence
+static const pw_filter_events fev=[]{ pw_filter_events e{}; e.version=PW_VERSION_FILTER_EVENTS; e.process=on_process; return e; }();
+static void on_signal(void* d,int){ pw_main_loop_quit(((App*)d)->loop); }
+
+int main(int argc,char** argv){
+  std::string bundle,name="gna-denoise",target,fin,fout; int rate=48000,threads=0; double latency=240; bool file=false;
+  for(int i=1;i<argc;i++){ std::string a=argv[i]; auto nx=[&]{ if(i+1>=argc){ fprintf(stderr,"missing value for %s\n",a.c_str()); exit(1);} return std::string(argv[++i]); };
+    if(a=="--bundle") bundle=nx(); else if(a=="--rate") rate=atoi(nx().c_str()); else if(a=="--threads") threads=atoi(nx().c_str()); else if(a=="--name") name=nx();
+    else if(a=="--target") target=nx(); else if(a=="--latency-ms") latency=atof(nx().c_str()); else if(a=="--file"){ file=true; fin=nx(); fout=nx(); }
+    else { fprintf(stderr,"unknown option %s\n",a.c_str()); return 1; } }
+  if(bundle.empty()||rate<16000||rate%16000){ fprintf(stderr,"usage: nsfilter --bundle DIR [--rate N*16000] [--threads N] [--name NAME] [--target NODE] [--latency-ms MS] | --file in.f32 out.f32\n"); return 1; }
+  int R=rate/16000; size_t prefill=(size_t)(latency*1e-3*rate);
+  if(file){ // offline: synchronous, big output ring, no prefill
+    auto b=rdfile(fin); size_t n=b.size()/4; const float* x=(const float*)b.data(); Pipeline pl(R,(n/R+4*FRAME_SAMPLES)*R+(1<<16)); if(!pl.eng.open(bundle,threads)) return 2;
+    std::vector<float> y(n); const size_t CH=1024; std::vector<float> o(CH); size_t produced=0; std::vector<float> all; std::vector<double> ft;
+    for(size_t i=0;i+CH<=n;i+=CH){ pl.block(x+i,o.data(),CH); all.insert(all.end(),o.begin(),o.end()); while(pl.step()) ft.push_back(pl.last_ms); }
+    // flush the output produced by the last frames (the zeros returned meanwhile are removed by the delay alignment below)
+    std::vector<float> rest(pl.rout.size()); pl.rout.pop(rest.data(),rest.size()); all.insert(all.end(),rest.begin(),rest.end()); (void)produced;
+    FILE* f=fopen(fout.c_str(),"wb"); fwrite(all.data(),4,all.size(),f); fclose(f); std::sort(ft.begin(),ft.end());
+    printf("offline: %zu in, %zu out samples, %zu frames, median frame %.1f ms, underruns(expected during warmup) %ld\n",n,all.size(),ft.size(),ft.empty()?0.0:ft[ft.size()/2],pl.underruns.load()); return 0; }
+
+  pw_init(&argc,&argv); Pipeline pl(R,(size_t)rate*2); if(!pl.eng.open(bundle,threads)) return 2;
+  { std::vector<float> z(FRAME_SAMPLES,0.f),y(FRAME_SAMPLES); pl.eng.process(z.data(),y.data()); pl.eng.reset_state(); } // warm-up
+  { std::vector<float> zeros(prefill,0.f); pl.rout.push(zeros.data(),zeros.size()); }
+  App app{}; app.pl=&pl; app.rate=rate; app.loop=pw_main_loop_new(nullptr);
+  pw_loop_add_signal(pw_main_loop_get_loop(app.loop),SIGINT,on_signal,&app); pw_loop_add_signal(pw_main_loop_get_loop(app.loop),SIGTERM,on_signal,&app);
+  char lat[64]; snprintf(lat,sizeof lat,"1024/%d",rate);
+  pw_properties* p=pw_properties_new(PW_KEY_NODE_NAME,name.c_str(),PW_KEY_NODE_DESCRIPTION,"GNA noise suppression",PW_KEY_MEDIA_TYPE,"Audio",PW_KEY_MEDIA_CATEGORY,"Filter",PW_KEY_MEDIA_ROLE,"DSP",PW_KEY_NODE_LATENCY,lat,nullptr);
+  if(target.empty()) pw_properties_set(p,PW_KEY_NODE_AUTOCONNECT,"false"); else pw_properties_set(p,PW_KEY_TARGET_OBJECT,target.c_str());
+  app.filter=pw_filter_new_simple(pw_main_loop_get_loop(app.loop),name.c_str(),p,&fev,&app);
+  app.pin=(Port*)pw_filter_add_port(app.filter,PW_DIRECTION_INPUT,PW_FILTER_PORT_FLAG_MAP_BUFFERS,sizeof(Port),pw_properties_new(PW_KEY_FORMAT_DSP,"32 bit float mono audio",PW_KEY_PORT_NAME,"input",nullptr),nullptr,0);
+  app.pout=(Port*)pw_filter_add_port(app.filter,PW_DIRECTION_OUTPUT,PW_FILTER_PORT_FLAG_MAP_BUFFERS,sizeof(Port),pw_properties_new(PW_KEY_FORMAT_DSP,"32 bit float mono audio",PW_KEY_PORT_NAME,"output",nullptr),nullptr,0);
+  if(pw_filter_connect(app.filter,PW_FILTER_FLAG_RT_PROCESS,nullptr,0)<0){ fprintf(stderr,"cannot connect the filter\n"); return 3; }
+  pl.start(); printf("nsfilter '%s' running at %d Hz, latency cushion %.0f ms\n",name.c_str(),rate,latency); fflush(stdout);
+  std::thread rep([&]{ long lu=0; while(pl.run){ for(int i=0;i<100&&pl.run;i++) std::this_thread::sleep_for(std::chrono::milliseconds(100)); long u=pl.underruns, bad=app.bad_rate; if(u!=lu||bad){ fprintf(stderr,"nsfilter: underruns %ld overruns %ld wrong-rate blocks %ld last frame %.1f ms\n",u,pl.overruns.load(),bad,pl.last_ms.load()); lu=u; } } });
+  pw_main_loop_run(app.loop); pl.stop(); rep.join(); pw_filter_destroy(app.filter); pw_main_loop_destroy(app.loop); pw_deinit(); return 0; }
