@@ -46,10 +46,11 @@ python3 - "$D/71-studio-headset.conf" <<'PY3'
 import sys
 p=sys.argv[1]; s=open(p).read()
 if 'name = hb1 ' not in s:
-    eq=[('hb1',100,0.9,7.0),('hb2',200,0.8,4.0),('hb3',400,0.8,3.0),('hb4',1600,1.0,3.0),('hb5',4000,1.0,3.0)]
+    eq=[('hb1',100,0.9,12.0),('hb2',200,0.8,4.0),('hb3',400,0.8,3.0),('hb4',1600,1.0,3.0),('hb5',4000,1.0,6.0)]
     nodes=''.join('          { type = builtin name = %s label = bq_peaking control = { "Freq" = %d.0 "Q" = %s "Gain" = %s } }\n'%(n,f,q,g) for n,f,q,g in eq)
+    nodes+='          { type = builtin name = hb6 label = bq_highshelf control = { "Freq" = 3000.0 "Q" = 0.7 "Gain" = 6.0 } }\n'
     s=s.replace('          { type = builtin name = warm ',nodes+'          { type = builtin name = warm ',1)
-    links='          { output = "gate:Output" input = "hb1:In" }\n'+''.join('          { output = "%s:Out" input = "%s:In" }\n'%(a[0],b[0]) for a,b in zip(eq,eq[1:]))+'          { output = "hb5:Out" input = "warm:In" }'
+    links='          { output = "gate:Output" input = "hb1:In" }\n'+''.join('          { output = "%s:Out" input = "%s:In" }\n'%(a[0],b[0]) for a,b in zip(eq,eq[1:]))+'          { output = "hb5:Out" input = "hb6:In" }\n          { output = "hb6:Out" input = "warm:In" }'
     s=s.replace('          { output = "gate:Output" input = "warm:In" }',links)
 open(p,'w').write(s)
 PY3
