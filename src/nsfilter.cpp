@@ -1,8 +1,9 @@
 // nsfilter: PipeWire filter node (mono in, mono out) that runs the Intel noise-suppression network on CPU+GNA.
-//   nsfilter --bundle DIR [--rate 48000] [--threads N] [--name NAME] [--target NODE] [--latency-ms 240]
+//   nsfilter --bundle DIR [--rate 48000] [--threads N] [--name NAME] [--target NODE] [--latency-ms 320] [--agc-target-db -30] [--max-gain-db 15] [--no-agc]
 //   nsfilter --bundle DIR --file in.f32 out.f32 [--rate 48000]      (offline test, no PipeWire; in.f32 is at --rate)
 // The model works at 16 kHz in 2048-sample frames, so the graph rate must be an integer multiple of 16000
-// (48000 by default). Inference runs on a worker thread; the realtime callback only resamples and moves samples
+// (48000 by default). A slow makeup gain (AGC, target RMS -30 dBFS, up to +15 dB, soft limiter) restores the level the model removes;
+// frames of digital silence skip the network. Inference runs on a worker thread; the realtime callback only resamples and moves samples
 // through lock-free rings. Without --target the node is not linked automatically (route it with wpctl/pw-link).
 #include "nsengine.h"
 #include <atomic>
@@ -49,15 +50,24 @@ struct Interpolator {
 struct Pipeline {
   int R; HybridEngine eng; Decimator dec; Interpolator itp; Ring rin, rout; std::atomic<bool> run{true}; std::thread th;
   std::atomic<long> underruns{0}, overruns{0}, frames{0}; std::atomic<double> last_ms{0}; std::vector<float> scratch;
+  double agc_target_db=-30, agc_max_db=15; bool agc=true; double gain=1.0; std::atomic<long> skipped{0};
   Pipeline(int r,size_t out_cap):R(r),dec(r),itp(r),rin(1<<17),rout(out_cap),scratch(16384){}
   // realtime side: n samples in, n samples out (silence while the pipeline has nothing yet)
   void block(const float* in,float* out,size_t n){
     std::vector<float>& tmp=scratch; if(tmp.size()<n) tmp.resize(n); size_t m=dec.run(in,n,tmp.data()); if(rin.push(tmp.data(),m)<m) overruns++;
     size_t got=rout.pop(out,n); if(got<n){ memset(out+got,0,(n-got)*4); underruns++; } }
+  // slow makeup gain towards a target RMS on frames that contain speech-level signal; soft limiter at the end
+  void apply_agc(float* y){
+    double e=0; for(int i=0;i<FRAME_SAMPLES;i++) e+=(double)y[i]*y[i]; double rms_db=10*log10(e/FRAME_SAMPLES+1e-12);
+    if(rms_db>-60){ double want=std::min(std::max(agc_target_db-rms_db,0.0),agc_max_db); double g=pow(10.0,want/20); gain+=(g-gain)*(g<gain?0.5:0.15); } // fast down, slow up
+    else gain+=(1.0-gain)*0.05;
+    for(int i=0;i<FRAME_SAMPLES;i++){ double v=y[i]*gain; y[i]=(float)(fabs(v)<0.8?v:copysign(0.8+0.2*tanh((fabs(v)-0.8)/0.2),v)); } }
   // worker side: process one frame if enough input is queued
   bool step(){
     if(rin.size()<(size_t)FRAME_SAMPLES) return false; float x[FRAME_SAMPLES], y[FRAME_SAMPLES]; rin.pop(x,FRAME_SAMPLES);
-    double t0=now_ms(); eng.process(x,y); last_ms=now_ms()-t0; frames++;
+    float mx=0; for(int i=0;i<FRAME_SAMPLES;i++) mx=std::max(mx,fabsf(x[i]));
+    if(mx<1e-6f){ memset(y,0,sizeof y); skipped++; last_ms=0; } // digital silence: nothing to denoise, skip the network
+    else { double t0=now_ms(); eng.process(x,y); last_ms=now_ms()-t0; frames++; if(agc) apply_agc(y); }
     std::vector<float> up((size_t)FRAME_SAMPLES*R); itp.run(y,FRAME_SAMPLES,up.data()); if(rout.push(up.data(),up.size())<up.size()) overruns++; return true; }
   void start(){ th=std::thread([this]{ while(run){ if(!step()) std::this_thread::sleep_for(std::chrono::milliseconds(2)); } }); }
   void stop(){ run=false; if(th.joinable()) th.join(); }
@@ -75,15 +85,15 @@ static const pw_filter_events fev=[]{ pw_filter_events e{}; e.version=PW_VERSION
 static void on_signal(void* d,int){ pw_main_loop_quit(((App*)d)->loop); }
 
 int main(int argc,char** argv){
-  std::string bundle,name="gna-denoise",target,fin,fout; int rate=48000,threads=0; double latency=240; bool file=false;
+  std::string bundle,name="gna-denoise",target,fin,fout; int rate=48000,threads=0; double latency=320; bool file=false, agc_on=true; double agc_t=-30, agc_m=15;
   for(int i=1;i<argc;i++){ std::string a=argv[i]; auto nx=[&]{ if(i+1>=argc){ fprintf(stderr,"missing value for %s\n",a.c_str()); exit(1);} return std::string(argv[++i]); };
     if(a=="--bundle") bundle=nx(); else if(a=="--rate") rate=atoi(nx().c_str()); else if(a=="--threads") threads=atoi(nx().c_str()); else if(a=="--name") name=nx();
-    else if(a=="--target") target=nx(); else if(a=="--latency-ms") latency=atof(nx().c_str()); else if(a=="--file"){ file=true; fin=nx(); fout=nx(); }
+    else if(a=="--target") target=nx(); else if(a=="--latency-ms") latency=atof(nx().c_str()); else if(a=="--agc-target-db") agc_t=atof(nx().c_str()); else if(a=="--max-gain-db") agc_m=atof(nx().c_str()); else if(a=="--no-agc") agc_on=false; else if(a=="--file"){ file=true; fin=nx(); fout=nx(); }
     else { fprintf(stderr,"unknown option %s\n",a.c_str()); return 1; } }
   if(bundle.empty()||rate<16000||rate%16000){ fprintf(stderr,"usage: nsfilter --bundle DIR [--rate N*16000] [--threads N] [--name NAME] [--target NODE] [--latency-ms MS] | --file in.f32 out.f32\n"); return 1; }
   int R=rate/16000; size_t prefill=(size_t)(latency*1e-3*rate);
   if(file){ // offline: synchronous, big output ring, no prefill
-    auto b=rdfile(fin); size_t n=b.size()/4; const float* x=(const float*)b.data(); Pipeline pl(R,(n/R+4*FRAME_SAMPLES)*R+(1<<16)); if(!pl.eng.open(bundle,threads)) return 2;
+    auto b=rdfile(fin); size_t n=b.size()/4; const float* x=(const float*)b.data(); Pipeline pl(R,(n/R+4*FRAME_SAMPLES)*R+(1<<16)); pl.agc=agc_on; pl.agc_target_db=agc_t; pl.agc_max_db=agc_m; if(!pl.eng.open(bundle,threads)) return 2;
     std::vector<float> y(n); const size_t CH=1024; std::vector<float> o(CH); size_t produced=0; std::vector<float> all; std::vector<double> ft;
     for(size_t i=0;i+CH<=n;i+=CH){ pl.block(x+i,o.data(),CH); all.insert(all.end(),o.begin(),o.end()); while(pl.step()) ft.push_back(pl.last_ms); }
     // flush the output produced by the last frames (the zeros returned meanwhile are removed by the delay alignment below)
@@ -91,7 +101,7 @@ int main(int argc,char** argv){
     FILE* f=fopen(fout.c_str(),"wb"); fwrite(all.data(),4,all.size(),f); fclose(f); std::sort(ft.begin(),ft.end());
     printf("offline: %zu in, %zu out samples, %zu frames, median frame %.1f ms, underruns(expected during warmup) %ld\n",n,all.size(),ft.size(),ft.empty()?0.0:ft[ft.size()/2],pl.underruns.load()); return 0; }
 
-  pw_init(&argc,&argv); Pipeline pl(R,(size_t)rate*2); if(!pl.eng.open(bundle,threads)) return 2;
+  pw_init(&argc,&argv); Pipeline pl(R,(size_t)rate*2); pl.agc=agc_on; pl.agc_target_db=agc_t; pl.agc_max_db=agc_m; if(!pl.eng.open(bundle,threads)) return 2;
   { std::vector<float> z(FRAME_SAMPLES,0.f),y(FRAME_SAMPLES); pl.eng.process(z.data(),y.data()); pl.eng.reset_state(); } // warm-up
   { std::vector<float> zeros(prefill,0.f); pl.rout.push(zeros.data(),zeros.size()); }
   App app{}; app.pl=&pl; app.rate=rate; app.loop=pw_main_loop_new(nullptr);
