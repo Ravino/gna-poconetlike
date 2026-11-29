@@ -1,0 +1,5 @@
+[Unit]
+Description=nsport health log line
+[Service]
+Type=oneshot
+ExecStart=@NSPORT@/scripts/health-log.sh
