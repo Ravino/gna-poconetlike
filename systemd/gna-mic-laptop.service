@@ -1,0 +1,14 @@
+[Unit]
+Description=Virtual microphone for GNA noise suppression: Laptop microphone
+After=gna-denoise-laptop.service
+Requires=gna-denoise-laptop.service
+PartOf=gna-denoise-laptop.service
+
+[Service]
+ExecStartPre=/bin/sleep 6
+ExecStart=/usr/bin/pw-loopback -n gna-mic-laptop --capture-props='{ node.name=gna-mic-laptop-in node.autoconnect=false node.passive=true stream.dont-remix=true }' --playback-props='{ node.name=gna_mic_laptop node.description="Laptop microphone (GNA denoise)" media.class=Audio/Source }'
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
