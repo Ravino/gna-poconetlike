@@ -1,0 +1,15 @@
+[Unit]
+Description=GNA noise-suppressed virtual microphone (%i)
+After=pipewire.service wireplumber.service
+Wants=pipewire.service
+
+[Service]
+EnvironmentFile=%h/.config/nsport/%i.env
+WorkingDirectory=@NSPORT@/work
+ExecStart=@NSPORT@/build/nsfilter --bundle @NSPORT@/build/bundle --name %i --capture ${CAPTURE} --source ${SOURCE} --description "${DESC}" $OPTS
+Restart=on-failure
+RestartSec=5
+Nice=-5
+
+[Install]
+WantedBy=default.target
