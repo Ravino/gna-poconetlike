@@ -89,3 +89,8 @@ Restore stage (`--air-db`, `--low-shelf-db`): the model works at 16 kHz, so its 
 +3 dB). `--air-db G` brings back the band above 8 kHz from the aligned input (4th-order high-pass, gated by the denoised
 signal), `--low-shelf-db G` adds a low shelf at 250 Hz. With `--air-db -2 --low-shelf-db 6` the offline spectrum on a Scarlett
 recording is within 5 dB of the unprocessed one everywhere. Both are off by default.
+
+Scarlett (fixed setup, chosen by ear): `systemd/gna-denoise-scarlett.service` runs `scripts/nsscarlett.sh --air-db -2 --low-shelf-db 6`:
+Scarlett input 1 -> GNA model (with restored highs and lows) -> the existing "Scarlett Input 1 (Studio)" chain, whose RNNoise stage
+is kept in bypass (`rnn:Dry Mix` 1.0, re-applied by the script, no edit of the chain config). To go back to RNNoise:
+`systemctl --user disable --now gna-denoise-scarlett`, then restart pipewire (or set `rnn:Dry Mix` to 0.12 and relink the mic).
