@@ -94,3 +94,8 @@ Scarlett (fixed setup, chosen by ear): `systemd/gna-denoise-scarlett.service` ru
 Scarlett input 1 -> GNA model (with restored highs and lows) -> the existing "Scarlett Input 1 (Studio)" chain, whose RNNoise stage
 is kept in bypass (`rnn:Dry Mix` 1.0, re-applied by the script, no edit of the chain config). To go back to RNNoise:
 `systemctl --user disable --now gna-denoise-scarlett`, then restart pipewire (or set `rnn:Dry Mix` to 0.12 and relink the mic).
+
+Room-reverb suppression (`--dereverb RT60 --dereverb-over X`): spectral subtraction of the late tail with an exponential decay
+model, 512-point STFT at 16 kHz on the model output (adds 24 ms). On 41 s of speech convolved with a synthetic RIR (RT60 0.5 s)
+it raised SI-SDR against the clean speech by only 0.6-0.9 dB over the model alone (0.7 dB -> 1.3-1.6 dB); the model itself
+lowers SI-SDR on reverberant input (3.7 -> 0.7 dB). Judge by ear: `scripts/scarlett_mode.sh dereverb|fixed|monitor on|off`.
