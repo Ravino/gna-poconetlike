@@ -36,3 +36,27 @@ GNA_LIB=$PWD/../build/libgna-act python ../py/stream_layers_act.py ../data/speec
 python ../py/hybrid_run.py ../data/speech/s_84.f32 ../data/speech/s_5895.f32 16                 # whole network, 55 convs on GNA
 ```
 `python` = the OpenVINO venv (`~/venvs/openvino-npu/bin/python -I`).
+
+## PipeWire filter (`src/nsfilter.cpp`)
+
+Mono filter node `gna-denoise` (input/output ports, 32-bit float). It decimates the graph rate (48 kHz by default) to the
+model's 16 kHz, runs 2048-sample frames on a worker thread (CPU segments + GNA), and interpolates back. The realtime
+callback only resamples and moves samples through lock-free rings. Latency: about 240 ms cushion (configurable,
+`--latency-ms`) plus the model's own 40 ms.
+
+Build needs the PipeWire headers (`libpipewire-0.3-dev`, `libspa-0.2-dev`); they can be unpacked from the .deb into a
+scratch directory with `dpkg -x` instead of installing. With `$PW` pointing at the unpacked `usr/include`:
+
+    g++ -O3 -march=native -std=c++17 src/nsfilter.cpp -I$OV/include -I/usr/local/include/gna \
+        -I$PW/pipewire-0.3 -I$PW/spa-0.2 -L$OV/libs -l:libopenvino.so.2641 -L/usr/local/lib -lgna \
+        -l:libpipewire-0.3.so.0 -lpthread -Wl,-rpath,$OV/libs -Wl,-rpath,/usr/local/lib -o build/nsfilter
+
+Run from `work/` (the bundle comes from `py/export_bundle.py`):
+
+    ../build/nsfilter --bundle ../build/bundle [--rate 48000] [--threads N] [--name NAME] [--target NODE]
+
+Without `--target` the node is not linked automatically; link it with `pw-link` or WirePlumber rules. An unconnected
+input is treated as silence. Offline check without PipeWire: `--file in48.f32 out48.f32` (output lags the input by
+2048 samples of pipeline fill plus the model delay). Measured: live pass-through of speech works, no underruns or overruns;
+offline SI-SDR against clean speech 15.37 dB versus 15.49 dB for the 16 kHz tool (difference is the 3:1 resampler).
+A pure tone is suppressed by the model as non-speech, so use speech to test.
