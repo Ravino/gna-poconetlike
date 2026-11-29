@@ -37,70 +37,49 @@ python ../py/hybrid_run.py ../data/speech/s_84.f32 ../data/speech/s_5895.f32 16 
 ```
 `python` = the OpenVINO venv (`~/venvs/openvino-npu/bin/python -I`).
 
-## PipeWire filter (`src/nsfilter.cpp`)
+## PipeWire integration (`src/nsfilter.cpp`)
 
-Mono filter node `gna-denoise` (input/output ports, 32-bit float). It decimates the graph rate (48 kHz by default) to the
-model's 16 kHz, runs 2048-sample frames on a worker thread (CPU segments + GNA), and interpolates back. The realtime
-callback only resamples and moves samples through lock-free rings. Latency: about 240 ms cushion (configurable,
-`--latency-ms`) plus the model's own 40 ms.
+`nsfilter` is one process per microphone. A capture stream records the microphone node (WirePlumber keeps it linked, also after
+unplug) and a playback stream publishes the result as a normal `Audio/Source`. It decimates the graph rate (48 kHz) to the model's
+16 kHz, runs 2048-sample frames on a worker thread (CPU segments plus GNA) and interpolates back; the realtime callbacks only resample
+and move samples through lock-free rings. When nobody reads the virtual microphone for 1.5 s the worker stops computing, so the GNA
+and the CPU are only used for microphones that are in use. Latency is about 390 ms (320 ms cushion that covers the 128 ms frame and
+about 60 ms of compute, 40 ms model delay, 24 ms reverb suppression); `--latency-ms` changes the cushion.
 
-Build needs the PipeWire headers (`libpipewire-0.3-dev`, `libspa-0.2-dev`); they can be unpacked from the .deb into a
-scratch directory with `dpkg -x` instead of installing. With `$PW` pointing at the unpacked `usr/include`:
+Build needs `libpipewire-0.3-dev` and `libspa-0.2-dev` (installed), with `$OV` the openvino directory of the venv:
 
-    g++ -O3 -march=native -std=c++17 src/nsfilter.cpp -I$OV/include -I/usr/local/include/gna \
-        -I$PW/pipewire-0.3 -I$PW/spa-0.2 -L$OV/libs -l:libopenvino.so.2641 -L/usr/local/lib -lgna \
-        -l:libpipewire-0.3.so.0 -lpthread -Wl,-rpath,$OV/libs -Wl,-rpath,/usr/local/lib -o build/nsfilter
+    g++ -O3 -march=native -std=c++17 src/nsfilter.cpp -I$OV/include -I/usr/local/include/gna $(pkg-config --cflags libpipewire-0.3) \
+        -L$OV/libs -l:libopenvino.so.2641 -L/usr/local/lib -lgna $(pkg-config --libs libpipewire-0.3) -lpthread \
+        -Wl,-rpath,$OV/libs -Wl,-rpath,/usr/local/lib -o build/nsfilter
 
-Run from `work/` (the bundle comes from `py/export_bundle.py`):
+Options: `--bundle DIR --capture NODE --source NAME [--description TEXT] [--rate 48000] [--threads N] [--latency-ms 320]`
+and the processing stages below. Offline test without PipeWire: `--file in48.f32 out48.f32` (output lags the input by the pipeline fill
+plus the model delay). A pure tone is suppressed by the model as non-speech; test with speech.
 
-    ../build/nsfilter --bundle ../build/bundle [--rate 48000] [--threads N] [--name NAME] [--target NODE]
+Processing stages (all measured on real recordings, chosen by ear):
+- Restore stage: the model works at 16 kHz, so its output has nothing above 8 kHz and about 6-8 dB less low end than RNNoise chains.
+  `--air-db G` brings the band above 8 kHz back from the aligned input (gated by the denoised signal), `--low-shelf-db G` adds a low
+  shelf at 250 Hz. With `--air-db -2 --low-shelf-db 6` the spectrum stays within about 5 dB of the unprocessed one everywhere.
+- Room-reverb suppression `--dereverb RT60 --dereverb-over X`: spectral subtraction of the late tail with an exponential decay model
+  (512-point STFT at 16 kHz). On speech with a synthetic RIR (RT60 0.5 s) it gains only 0.6-0.9 dB SI-SDR, the audible effect was
+  judged good by listening.
+- Off by default and not used: `--agc` (slow makeup gain towards -30 dBFS, soft limiter) and `--dry-db N` (parallel dry mix);
+  both sounded overloaded in listening tests.
 
-Without `--target` the node is not linked automatically; link it with `pw-link` or WirePlumber rules. An unconnected
-input is treated as silence. Offline check without PipeWire: `--file in48.f32 out48.f32` (output lags the input by
-2048 samples of pipeline fill plus the model delay). Measured: live pass-through of speech works, no underruns or overruns;
-offline SI-SDR against clean speech 15.37 dB versus 15.49 dB for the 16 kHz tool (difference is the 3:1 resampler).
-A pure tone is suppressed by the model as non-speech, so use speech to test.
+### Permanent setup (user systemd units and PipeWire config)
 
-Makeup gain and idle: the network lowers speech by about 8-10 dB (same in the float model), so nsfilter applies a slow AGC
-after it (`--agc-target-db -30`, `--max-gain-db 15`, soft limiter at 0.8..1.0, `--no-agc` to disable). On 60 s of real
-speech it adds +7.2 dB on speech windows. Frames of digital silence skip the network. Default cushion is now 320 ms
-(`--latency-ms`), up from 240 ms, to ride out CPU scheduling spikes.
-
-Dry path: the network also removes quiet speech, so nsfilter adds the original signal back at `--dry-db` (default -12 dB),
-aligned by the model delay. On a 5-minute recording this cut the loss on quiet windows from -15 dB to -8 dB and on the
-loudest (transient) windows from -53 dB to -12 dB. `--dry-db -100` turns it off. Pre-gain on the input did not change what
-the model keeps (checked with +6/+12/+18 dB), so there is none.
-
-Update after listening tests: the first variant (no AGC, no dry mix) sounded better and had no overload, so both are now
-off by default and enabled with `--agc` and `--dry-db N`.
-
-## Permanent setup (user systemd units)
-
-`systemd/` holds four units, copied to `~/.config/systemd/user/` and enabled: `gna-denoise-headset`, `gna-denoise-laptop`
-(run `scripts/nsmic.sh`: one nsfilter plus a loop that keeps the microphone and the virtual-microphone links in place, also
-after unplug/replug) and `gna-mic-headset`, `gna-mic-laptop` (`pw-loopback` that exposes the filter output as a normal
-`Audio/Source`). Applications now see two extra microphones: "Headset microphone (GNA denoise)" (`gna_mic_headset`) and
-"Laptop microphone (GNA denoise)" (`gna_mic_laptop`). The system default source is not changed. Scarlett is not wired yet.
-Reinstall: `cp systemd/*.service ~/.config/systemd/user/ && systemctl --user daemon-reload`.
-Both instances share the one GNA; frames of digital silence are skipped.
-
-Restore stage (`--air-db`, `--low-shelf-db`): the model works at 16 kHz, so its output has nothing above 8 kHz and about
-6-8 dB less low end than RNNoise-based chains (measured on Scarlett recordings: 8-20 kHz at -45 dB, 50-200 Hz at -4 dB versus
-+3 dB). `--air-db G` brings back the band above 8 kHz from the aligned input (4th-order high-pass, gated by the denoised
-signal), `--low-shelf-db G` adds a low shelf at 250 Hz. With `--air-db -2 --low-shelf-db 6` the offline spectrum on a Scarlett
-recording is within 5 dB of the unprocessed one everywhere. Both are off by default.
-
-Scarlett (fixed setup, chosen by ear): `systemd/gna-denoise-scarlett.service` runs `scripts/nsscarlett.sh --air-db -2 --low-shelf-db 6`:
-Scarlett input 1 -> GNA model (with restored highs and lows) -> the existing "Scarlett Input 1 (Studio)" chain, whose RNNoise stage
-is kept in bypass (`rnn:Dry Mix` 1.0, re-applied by the script, no edit of the chain config). To go back to RNNoise:
-`systemctl --user disable --now gna-denoise-scarlett`, then restart pipewire (or set `rnn:Dry Mix` to 0.12 and relink the mic).
-
-Room-reverb suppression (`--dereverb RT60 --dereverb-over X`): spectral subtraction of the late tail with an exponential decay
-model, 512-point STFT at 16 kHz on the model output (adds 24 ms). On 41 s of speech convolved with a synthetic RIR (RT60 0.5 s)
-it raised SI-SDR against the clean speech by only 0.6-0.9 dB over the model alone (0.7 dB -> 1.3-1.6 dB); the model itself
-lowers SI-SDR on reverberant input (3.7 -> 0.7 dB). Judge by ear: `scripts/scarlett_mode.sh dereverb|fixed|monitor on|off`.
-
-Final Scarlett setup: the chain config `70-scarlett-input1-studio.conf` no longer contains RNNoise (original saved in
-`~/.config/pipewire/backup/`), presence +2.5 dB at 3.2 kHz and air +3 dB, chosen by ear; the GNA service feeds it. If the service is
-down, WirePlumber links the raw microphone to the chain. `scripts/nsscarlett.sh` only keeps the links; test feed from another mic:
-`scripts/scarlett_mode.sh source headset` (and `source scarlett` to go back), `monitor on|off` for the headphones.
+- `systemd/gna-mic@.service` is a template; instance `NAME` reads `~/.config/nsport/NAME.env` (copies in `systemd/env/`): `CAPTURE`
+  (microphone node), `SOURCE` (virtual microphone node name), `DESC` and `OPTS`. Instances: `headset`, `laptop`, `scarlett`
+  (`gna_mic_headset`, `gna_mic_laptop`, `gna_mic_scarlett`). Reinstall:
+  `cp systemd/env/*.env ~/.config/nsport/; cp systemd/gna-mic@.service ~/.config/systemd/user/; systemctl --user daemon-reload`.
+- Studio chains (filter-chain configs in `~/.config/pipewire/pipewire.conf.d/`): `70-scarlett-input1-studio.conf` is the master preset
+  (HPF 80 Hz, gate, warm +3.5 dB at 150 Hz, mud -3.5 dB at 350 Hz, presence +2.5 dB at 3.2 kHz, de-ess -3 dB at 6.8 kHz, valve, expander,
+  leveler, compressor, air +3 dB at 10 kHz, limiter) and reads `gna_mic_scarlett`. `scripts/gen_studio_chains.sh` generates
+  `71-studio-headset.conf` and `72-studio-laptop.conf` from it, reading `gna_mic_headset` and `gna_mic_laptop`. After a preset change
+  run the script and restart pipewire. The original RNNoise version of the master chain is saved in `~/.config/pipewire/backup/`.
+- Nodes seen by applications: "Scarlett Input 1 (Studio)", "Headset (Studio)", "Laptop (Studio)" and the plain GNA microphones.
+  The system default source is not changed.
+- Test: feed another microphone into a chain by editing `CAPTURE` in `~/.config/nsport/NAME.env` and
+  `systemctl --user restart gna-mic@NAME`. To hear a chain in the headphones:
+  `pw-link scarlett_in1_studio:capture_MONO alsa_output.usb-Logitech_PRO_X_Wireless_Gaming_Headset-00.analog-stereo:playback_FL` (and `_FR`).
+- Switch off: `systemctl --user disable --now gna-mic@headset gna-mic@laptop gna-mic@scarlett`.
