@@ -1,0 +1,13 @@
+[Unit]
+Description=GNA noise suppression: Scarlett input 1 into the studio chain
+After=pipewire.service wireplumber.service
+Wants=pipewire.service
+
+[Service]
+ExecStart=@NSPORT@/scripts/nsscarlett.sh --air-db -2 --low-shelf-db 6
+Restart=on-failure
+RestartSec=5
+Nice=-5
+
+[Install]
+WantedBy=default.target
