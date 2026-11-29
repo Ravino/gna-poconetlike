@@ -1,6 +1,6 @@
 // nsfilter: PipeWire virtual microphone that runs the Intel noise-suppression network on CPU+GNA.
 //   nsfilter --bundle DIR --capture NODE --source NAME [--description TEXT] [--rate 48000] [--threads N] [--latency-ms 320]
-//            [--air-db G] [--low-shelf-db G] [--dereverb RT60 [--dereverb-over X]] [--agc ...] [--dry-db G]
+//            [--air-db G] [--low-shelf-db G] [--declick DB] [--dereverb RT60 [--dereverb-over X]] [--agc ...] [--dry-db G]
 //   nsfilter --bundle DIR --file in.f32 out.f32 [options]      (offline test, no PipeWire; in.f32 is at --rate)
 // A capture stream records the microphone NODE (WirePlumber keeps it linked, also after unplug) and a playback stream
 // publishes the result as a normal Audio/Source called NAME; both share a node.group so they run in one cycle.
@@ -84,11 +84,29 @@ struct Interpolator {
     memcpy(hist.data(),buf.data()+n,L*4); }
 };
 
+// ---------- keyboard-click suppressor: a short burst that is far above both its neighbours (20..80 ms away on each side) is pulled down to the neighbour level
+// (speech sounds always have loud neighbours, so consonants are not touched; clicks over continuous speech stay)
+struct Declick {
+  double thr_db=0; bool on=false; long hits=0;
+  void run(float* y,int n){
+    const int B=64, nb=n/B, W0=8, W1=20; std::vector<float> e(nb), g(nb,1.f);
+    for(int j=0;j<nb;j++){ double a=0; for(int i=0;i<B;i++) a+=(double)y[j*B+i]*y[j*B+i]; e[j]=(float)(a/B); }
+    const float thr=(float)pow(10.0,thr_db/10);
+    for(int j=0;j<nb;j++){
+      auto avg=[&](int a,int b,bool& ok){ double s=0; int c=0; for(int k=a;k<=b;k++) if(k>=0&&k<nb){ s+=e[k]; c++; } ok=c>=4; return c?s/c:0.0; };
+      bool okl,okr; double l=avg(j-W1,j-W0,okl), r=avg(j+W0,j+W1,okr);
+      if(!okl&&!okr) continue; double bg=okl&&okr?std::max(l,r):(okl?l:r); bg=std::max(bg,1e-9);
+      if(e[j]>1e-7f && e[j]>bg*thr){ g[j]=(float)std::max(0.06,sqrt(bg/e[j])); hits++; } }
+    // widen by one bin each side, smooth the gain curve sample by sample
+    std::vector<float> g2(g); for(int j=0;j<nb;j++) if(g[j]<1.f){ if(j>0) g2[j-1]=std::min(g2[j-1],g[j]); if(j+1<nb) g2[j+1]=std::min(g2[j+1],g[j]); }
+    float cur=1.f; for(int j=0;j<nb;j++) for(int i=0;i<B;i++){ float t=g2[j]; cur+=(t-cur)*(t<cur?0.25f:0.08f); y[j*B+i]*=cur; } }
+};
+
 // ---------- denoising pipeline: graph-rate samples in -> graph-rate samples out
 struct Pipeline {
   int R; HybridEngine eng; Decimator dec; Interpolator itp; Ring rin, rout; std::atomic<bool> run{true}; std::thread th;
   std::atomic<long> underruns{0}, overruns{0}, frames{0}; std::atomic<double> last_ms{0}; std::vector<float> scratch;
-  double agc_target_db=-30, agc_max_db=15; bool agc=false; double gain=1.0; std::atomic<long> skipped{0}; double dry_db=-100; float dry_tail[640]={0}; Dereverb drv;
+  double agc_target_db=-30, agc_max_db=15; bool agc=false; double gain=1.0; std::atomic<long> skipped{0}; double dry_db=-100; float dry_tail[640]={0}; Dereverb drv; Declick dcl;
   // restore stage: the model works at 16 kHz and thins the lows, so the band above 8 kHz comes back from the aligned input (gated by the denoised signal) and the lows get a shelf
   double air_db=-100, low_db=0, low_hz=250; Biquad hp1,hp2,lows; std::vector<float> dryr; std::atomic<size_t> wsamp{0}; size_t rsamp=0, adelay=0; double aenv=0;
   std::atomic<double> last_pull_ms{0}; size_t prefill_n=0; bool idle=false;
@@ -127,6 +145,7 @@ struct Pipeline {
       if(dry_db>-90){ const float k=(float)pow(10.0,dry_db/20); for(int i=0;i<FRAME_SAMPLES;i++) y[i]+=k*(i<640?dry_tail[i]:x[i-640]); }
       if(agc) apply_agc(y); }
     memcpy(dry_tail,x+FRAME_SAMPLES-640,sizeof dry_tail);
+    if(dcl.on) dcl.run(y,FRAME_SAMPLES);
     if(drv.on){ float t[FRAME_SAMPLES]; drv.run(y,t,FRAME_SAMPLES); memcpy(y,t,sizeof t); }
     std::vector<float> up((size_t)FRAME_SAMPLES*R); itp.run(y,FRAME_SAMPLES,up.data()); if(rout.push(up.data(),up.size())<up.size()) overruns++; return true; }
   void start(){ last_pull_ms=now_ms(); th=std::thread([this]{ while(run){ if(now_ms()-last_pull_ms.load()>1500){ go_idle(); std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; } idle=false; if(!step()) std::this_thread::sleep_for(std::chrono::milliseconds(2)); } }); }
@@ -142,15 +161,15 @@ static void play_process(void* d){ App* a=(App*)d; pw_buffer* b=pw_stream_dequeu
 static void on_signal(void* d,int){ pw_main_loop_quit(((App*)d)->loop); }
 
 int main(int argc,char** argv){
-  std::string bundle,name="gna-denoise",capture,source="gna_mic",desc="GNA denoised microphone",fin,fout; int rate=48000,threads=0; double latency=320; bool file=false, agc_on=false; double agc_t=-30, agc_m=15, dry=-100, air=-100, lows_db=0, drv_rt=0, drv_over=1.0;
+  std::string bundle,name="gna-denoise",capture,source="gna_mic",desc="GNA denoised microphone",fin,fout; int rate=48000,threads=0; double latency=320; bool file=false, agc_on=false; double agc_t=-30, agc_m=15, dry=-100, air=-100, lows_db=0, drv_rt=0, drv_over=1.0, dcl_db=0;
   for(int i=1;i<argc;i++){ std::string a=argv[i]; auto nx=[&]{ if(i+1>=argc){ fprintf(stderr,"missing value for %s\n",a.c_str()); exit(1);} return std::string(argv[++i]); };
     if(a=="--bundle") bundle=nx(); else if(a=="--rate") rate=atoi(nx().c_str()); else if(a=="--threads") threads=atoi(nx().c_str()); else if(a=="--name") name=nx();
-    else if(a=="--capture") capture=nx(); else if(a=="--source") source=nx(); else if(a=="--description") desc=nx(); else if(a=="--latency-ms") latency=atof(nx().c_str()); else if(a=="--agc-target-db") agc_t=atof(nx().c_str()); else if(a=="--max-gain-db") agc_m=atof(nx().c_str()); else if(a=="--dry-db") dry=atof(nx().c_str()); else if(a=="--air-db") air=atof(nx().c_str()); else if(a=="--low-shelf-db") lows_db=atof(nx().c_str()); else if(a=="--dereverb") drv_rt=atof(nx().c_str()); else if(a=="--dereverb-over") drv_over=atof(nx().c_str()); else if(a=="--agc") agc_on=true; else if(a=="--file"){ file=true; fin=nx(); fout=nx(); }
+    else if(a=="--capture") capture=nx(); else if(a=="--source") source=nx(); else if(a=="--description") desc=nx(); else if(a=="--latency-ms") latency=atof(nx().c_str()); else if(a=="--agc-target-db") agc_t=atof(nx().c_str()); else if(a=="--max-gain-db") agc_m=atof(nx().c_str()); else if(a=="--dry-db") dry=atof(nx().c_str()); else if(a=="--air-db") air=atof(nx().c_str()); else if(a=="--low-shelf-db") lows_db=atof(nx().c_str()); else if(a=="--dereverb") drv_rt=atof(nx().c_str()); else if(a=="--dereverb-over") drv_over=atof(nx().c_str()); else if(a=="--declick"){ dcl_db=atof(nx().c_str()); } else if(a=="--agc") agc_on=true; else if(a=="--file"){ file=true; fin=nx(); fout=nx(); }
     else { fprintf(stderr,"unknown option %s\n",a.c_str()); return 1; } }
   if(bundle.empty()||rate<16000||rate%16000){ fprintf(stderr,"usage: nsfilter --bundle DIR --capture NODE --source NAME [--description TEXT] [--rate N*16000] [--threads N] [--latency-ms MS] | --file in.f32 out.f32\n"); return 1; }
   int R=rate/16000; size_t prefill=(size_t)(latency*1e-3*rate);
   if(file){ // offline: synchronous, big output ring, no prefill
-    auto b=rdfile(fin); size_t n=b.size()/4; const float* x=(const float*)b.data(); Pipeline pl(R,(n/R+4*FRAME_SAMPLES)*R+(1<<16)); pl.dry_db=dry; pl.air_db=air; pl.low_db=lows_db; if(drv_rt>0) pl.drv.init(drv_rt,drv_over,-15,40); pl.setup_restore(0,rate); pl.agc=agc_on; pl.agc_target_db=agc_t; pl.agc_max_db=agc_m; if(!pl.eng.open(bundle,threads)) return 2;
+    auto b=rdfile(fin); size_t n=b.size()/4; const float* x=(const float*)b.data(); Pipeline pl(R,(n/R+4*FRAME_SAMPLES)*R+(1<<16)); pl.dry_db=dry; if(dcl_db>0){ pl.dcl.on=true; pl.dcl.thr_db=dcl_db; } pl.air_db=air; pl.low_db=lows_db; if(drv_rt>0) pl.drv.init(drv_rt,drv_over,-15,40); pl.setup_restore(0,rate); pl.agc=agc_on; pl.agc_target_db=agc_t; pl.agc_max_db=agc_m; if(!pl.eng.open(bundle,threads)) return 2;
     std::vector<float> y(n); const size_t CH=1024; std::vector<float> o(CH); size_t produced=0; std::vector<float> all; std::vector<double> ft;
     for(size_t i=0;i+CH<=n;i+=CH){ pl.block(x+i,o.data(),CH); all.insert(all.end(),o.begin(),o.end()); while(pl.step()) ft.push_back(pl.last_ms); }
     // flush the output produced by the last frames (the zeros returned meanwhile are removed by the delay alignment below)
@@ -158,7 +177,7 @@ int main(int argc,char** argv){
     FILE* f=fopen(fout.c_str(),"wb"); fwrite(all.data(),4,all.size(),f); fclose(f); std::sort(ft.begin(),ft.end());
     printf("offline: %zu in, %zu out samples, %zu frames, median frame %.1f ms, underruns(expected during warmup) %ld\n",n,all.size(),ft.size(),ft.empty()?0.0:ft[ft.size()/2],pl.underruns.load()); return 0; }
 
-  pw_init(&argc,&argv); Pipeline pl(R,(size_t)rate*2); pl.dry_db=dry; pl.air_db=air; pl.low_db=lows_db; if(drv_rt>0) pl.drv.init(drv_rt,drv_over,-15,40); pl.setup_restore(prefill,rate); pl.prefill_n=prefill; pl.agc=agc_on; pl.agc_target_db=agc_t; pl.agc_max_db=agc_m; if(!pl.eng.open(bundle,threads)) return 2;
+  pw_init(&argc,&argv); Pipeline pl(R,(size_t)rate*2); pl.dry_db=dry; if(dcl_db>0){ pl.dcl.on=true; pl.dcl.thr_db=dcl_db; } pl.air_db=air; pl.low_db=lows_db; if(drv_rt>0) pl.drv.init(drv_rt,drv_over,-15,40); pl.setup_restore(prefill,rate); pl.prefill_n=prefill; pl.agc=agc_on; pl.agc_target_db=agc_t; pl.agc_max_db=agc_m; if(!pl.eng.open(bundle,threads)) return 2;
   { std::vector<float> z(FRAME_SAMPLES,0.f),y(FRAME_SAMPLES); pl.eng.process(z.data(),y.data()); pl.eng.reset_state(); } // warm-up
   { std::vector<float> zeros(prefill,0.f); pl.rout.push(zeros.data(),zeros.size()); }
   App app{}; app.pl=&pl; app.loop=pw_main_loop_new(nullptr);
