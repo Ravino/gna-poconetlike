@@ -20,3 +20,14 @@ s=s.replace('          { type = builtin name = air ',node+'          { type = bu
 s=s.replace('{ output = "comp:Output" input = "air:In" }','{ output = "comp:Output" input = "dens:Input" }\n          { output = "dens:Output" input = "air:In" }')
 open(p,'w').write(s)
 PY
+# Headset only: the USB headset microphone is ~15 dB quieter than the Scarlett after the model (speech about -60 dBFS), below the gate and
+# expander thresholds, which flutters ("ripple"). A fixed +12 dB stage in front brings it to the level the preset was tuned for.
+python3 - "$D/71-studio-headset.conf" <<'PY2'
+import sys
+p=sys.argv[1]; s=open(p).read()
+if 'name = pre ' not in s:
+    s=s.replace('          { type = builtin name = hp ','          { type = builtin name = pre label = linear control = { "Mult" = 4.0 "Add" = 0.0 } }\n          { type = builtin name = hp ',1)
+    s=s.replace('        links = [\n','        links = [\n          { output = "pre:Out" input = "hp:In" }\n',1)
+    s=s.replace('inputs = [ "hp:In" ]','inputs = [ "pre:In" ]')
+open(p,'w').write(s)
+PY2
