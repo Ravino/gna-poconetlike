@@ -31,12 +31,16 @@ if 'name = pre ' not in s:
     s=s.replace('inputs = [ "hp:In" ]','inputs = [ "pre:In" ]')
 open(p,'w').write(s)
 PY2
-# Headset only: the headset microphone has almost no low end (below 100 Hz about 30 dB under the Scarlett reference), so add body at 130 Hz.
+# Headset only: match the Scarlett reference spectrum (morning voice note, 1/3-octave comparison on 2026-11-29). The headset microphone is far
+# weaker below 400 Hz (100 Hz: 20 dB, 160 Hz: 14 dB, 250 Hz: 9 dB), 1.6 kHz 6 dB and 4 kHz 6 dB; about 60 % of the gap is corrected.
 python3 - "$D/71-studio-headset.conf" <<'PY3'
 import sys
 p=sys.argv[1]; s=open(p).read()
-if 'name = body ' not in s:
-    s=s.replace('          { type = builtin name = warm ','          { type = builtin name = body label = bq_peaking control = { "Freq" = 130.0 "Q" = 0.7 "Gain" = 3.5 } }\n          { type = builtin name = warm ',1)
-    s=s.replace('{ output = "gate:Output" input = "warm:In" }','{ output = "gate:Output" input = "body:In" }\n          { output = "body:Out" input = "warm:In" }')
+if 'name = hb1 ' not in s:
+    eq=[('hb1',100,0.9,7.0),('hb2',200,0.8,4.0),('hb3',400,0.8,3.0),('hb4',1600,1.0,3.0),('hb5',4000,1.0,3.0)]
+    nodes=''.join('          { type = builtin name = %s label = bq_peaking control = { "Freq" = %d.0 "Q" = %s "Gain" = %s } }\n'%(n,f,q,g) for n,f,q,g in eq)
+    s=s.replace('          { type = builtin name = warm ',nodes+'          { type = builtin name = warm ',1)
+    links='          { output = "gate:Output" input = "hb1:In" }\n'+''.join('          { output = "%s:Out" input = "%s:In" }\n'%(a[0],b[0]) for a,b in zip(eq,eq[1:]))+'          { output = "hb5:Out" input = "warm:In" }'
+    s=s.replace('          { output = "gate:Output" input = "warm:In" }',links)
 open(p,'w').write(s)
 PY3
