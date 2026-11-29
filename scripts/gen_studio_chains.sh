@@ -31,3 +31,12 @@ if 'name = pre ' not in s:
     s=s.replace('inputs = [ "hp:In" ]','inputs = [ "pre:In" ]')
 open(p,'w').write(s)
 PY2
+# Headset only: the headset microphone has almost no low end (below 100 Hz about 30 dB under the Scarlett reference), so add body at 130 Hz.
+python3 - "$D/71-studio-headset.conf" <<'PY3'
+import sys
+p=sys.argv[1]; s=open(p).read()
+if 'name = body ' not in s:
+    s=s.replace('          { type = builtin name = warm ','          { type = builtin name = body label = bq_peaking control = { "Freq" = 130.0 "Q" = 0.7 "Gain" = 3.5 } }\n          { type = builtin name = warm ',1)
+    s=s.replace('{ output = "gate:Output" input = "warm:In" }','{ output = "gate:Output" input = "body:In" }\n          { output = "body:Out" input = "warm:In" }')
+open(p,'w').write(s)
+PY3
