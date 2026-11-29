@@ -73,10 +73,11 @@ Processing stages (all measured on real recordings, chosen by ear):
   (`gna_mic_headset`, `gna_mic_laptop`, `gna_mic_scarlett`). Reinstall:
   `cp systemd/env/*.env ~/.config/nsport/; cp systemd/gna-mic@.service ~/.config/systemd/user/; systemctl --user daemon-reload`.
 - Studio chains (filter-chain configs in `~/.config/pipewire/pipewire.conf.d/`): `70-scarlett-input1-studio.conf` is the master preset
-  (HPF 80 Hz, gate, warm +3.5 dB at 150 Hz, mud -3.5 dB at 350 Hz, presence +2.5 dB at 3.2 kHz, de-ess -3 dB at 6.8 kHz, valve, expander,
+  (HPF 80 Hz, gate, warm +4.5 dB at 150 Hz, mud -3.5 dB at 350 Hz, presence +2.5 dB at 3.2 kHz, de-ess -4 dB at 6.8 kHz, valve, expander,
   leveler, compressor, air +3 dB at 10 kHz, limiter) and reads `gna_mic_scarlett`. `scripts/gen_studio_chains.sh` generates
   `71-studio-headset.conf` and `72-studio-laptop.conf` from it, reading `gna_mic_headset` and `gna_mic_laptop`. After a preset change
   run the script and restart pipewire. The original RNNoise version of the master chain is saved in `~/.config/pipewire/backup/`.
+- The headset chain additionally has parallel compression (`dens`, ratio 6, 40 % wet) for body; `gen_studio_chains.sh` adds it. A copy of the master preset is in `pipewire/` for versioning.
 - Nodes seen by applications: "Scarlett Input 1 (Studio)", "Headset (Studio)", "Laptop (Studio)" and the plain GNA microphones.
   The system default source is not changed.
 - Test: feed another microphone into a chain by editing `CAPTURE` in `~/.config/nsport/NAME.env` and
