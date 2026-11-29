@@ -1,16 +1,18 @@
-// nsfilter: PipeWire filter node (mono in, mono out) that runs the Intel noise-suppression network on CPU+GNA.
-//   nsfilter --bundle DIR [--rate 48000] [--threads N] [--name NAME] [--target NODE] [--latency-ms 320] [--agc-target-db -30] [--max-gain-db 15] [--dry-db -100] [--air-db -100] [--low-shelf-db 0] [--dereverb RT60_seconds] [--dereverb-over 1.0] [--agc]
-//   nsfilter --bundle DIR --file in.f32 out.f32 [--rate 48000]      (offline test, no PipeWire; in.f32 is at --rate)
-// The model works at 16 kHz in 2048-sample frames, so the graph rate must be an integer multiple of 16000
-// (48000 by default). A slow makeup gain (AGC, target RMS -30 dBFS, up to +15 dB, soft limiter) restores the level the model removes;
-// frames of digital silence skip the network. Inference runs on a worker thread; the realtime callback only resamples and moves samples
-// through lock-free rings. Without --target the node is not linked automatically (route it with wpctl/pw-link).
+// nsfilter: PipeWire virtual microphone that runs the Intel noise-suppression network on CPU+GNA.
+//   nsfilter --bundle DIR --capture NODE --source NAME [--description TEXT] [--rate 48000] [--threads N] [--latency-ms 320]
+//            [--air-db G] [--low-shelf-db G] [--dereverb RT60 [--dereverb-over X]] [--agc ...] [--dry-db G]
+//   nsfilter --bundle DIR --file in.f32 out.f32 [options]      (offline test, no PipeWire; in.f32 is at --rate)
+// A capture stream records the microphone NODE (WirePlumber keeps it linked, also after unplug) and a playback stream
+// publishes the result as a normal Audio/Source called NAME; both share a node.group so they run in one cycle.
+// The model works at 16 kHz in 2048-sample frames, so the rate must be a multiple of 16000. Inference runs on a worker
+// thread; the realtime callbacks only resample and move samples through lock-free rings. When nobody reads the virtual
+// microphone for 1.5 s the worker stops computing and the GNA stays free.
 #include "nsengine.h"
 #include <atomic>
 #include <csignal>
 #include <pipewire/pipewire.h>
-#include <pipewire/filter.h>
 #include <spa/param/audio/format-utils.h>
+#include <pipewire/stream.h>
 
 // ---------- single-producer single-consumer float ring
 struct Ring {
@@ -19,7 +21,7 @@ struct Ring {
   size_t size() const { return head.load(std::memory_order_acquire)-tail.load(std::memory_order_acquire); }
   size_t space() const { return b.size()-size(); }
   size_t push(const float* x,size_t n){ n=std::min(n,space()); size_t h=head.load(std::memory_order_relaxed); for(size_t i=0;i<n;i++) b[(h+i)&mask]=x[i]; head.store(h+n,std::memory_order_release); return n; }
-  size_t pop(float* y,size_t n){ n=std::min(n,size()); size_t t=tail.load(std::memory_order_relaxed); for(size_t i=0;i<n;i++) y[i]=b[(t+i)&mask]; tail.store(t+n,std::memory_order_release); return n; }
+  size_t pop(float* y,size_t n){ if(size()>b.size()) tail.store(head.load()); n=std::min(n,size()); size_t t=tail.load(std::memory_order_relaxed); for(size_t i=0;i<n;i++) y[i]=b[(t+i)&mask]; tail.store(t+n,std::memory_order_release); return n; }
 };
 
 // ---------- windowed-sinc lowpass shared by the decimator and the interpolator
@@ -88,17 +90,27 @@ struct Pipeline {
   std::atomic<long> underruns{0}, overruns{0}, frames{0}; std::atomic<double> last_ms{0}; std::vector<float> scratch;
   double agc_target_db=-30, agc_max_db=15; bool agc=false; double gain=1.0; std::atomic<long> skipped{0}; double dry_db=-100; float dry_tail[640]={0}; Dereverb drv;
   // restore stage: the model works at 16 kHz and thins the lows, so the band above 8 kHz comes back from the aligned input (gated by the denoised signal) and the lows get a shelf
-  double air_db=-100, low_db=0, low_hz=250; Biquad hp1,hp2,lows; std::vector<float> adl; size_t apos=0, adelay=0; double aenv=0;
-  void setup_restore(size_t prefill,int rate){ if(air_db>-90){ adelay=prefill+(size_t)640*R+(size_t)2*(32*R)*1+(drv.on?(size_t)(Dereverb::NF-Dereverb::HOP)*R:0); adl.assign(adelay+1,0.f); hp1.highpass(rate,8000,0.541); hp2.highpass(rate,8000,1.307); } if(low_db!=0) lows.lowshelf(rate,low_hz,low_db); }
+  double air_db=-100, low_db=0, low_hz=250; Biquad hp1,hp2,lows; std::vector<float> dryr; std::atomic<size_t> wsamp{0}; size_t rsamp=0, adelay=0; double aenv=0;
+  std::atomic<double> last_pull_ms{0}; size_t prefill_n=0; bool idle=false;
+  void setup_restore(size_t prefill,int rate){ if(air_db>-90){ adelay=prefill+(size_t)640*R+(size_t)2*(32*R)*1+(drv.on?(size_t)(Dereverb::NF-Dereverb::HOP)*R:0); dryr.assign(1<<17,0.f); hp1.highpass(rate,8000,0.541); hp2.highpass(rate,8000,1.307); } if(low_db!=0) lows.lowshelf(rate,low_hz,low_db); }
   Pipeline(int r,size_t out_cap):R(r),dec(r),itp(r),rin(1<<17),rout(out_cap),scratch(16384){}
   // realtime side: n samples in, n samples out (silence while the pipeline has nothing yet)
-  void block(const float* in,float* out,size_t n){
+  // capture side (realtime): n graph-rate samples in
+  void push_in(const float* in,size_t n){
     std::vector<float>& tmp=scratch; if(tmp.size()<n) tmp.resize(n); size_t m=dec.run(in,n,tmp.data()); if(rin.push(tmp.data(),m)<m) overruns++;
+    if(air_db>-90){ size_t w=wsamp.load(std::memory_order_relaxed); for(size_t i=0;i<n;i++) dryr[(w+i)&(dryr.size()-1)]=hp2.run(hp1.run(in[i])); wsamp.store(w+n,std::memory_order_release); } }
+  // playback side (realtime): n graph-rate samples out (silence while the pipeline has nothing yet)
+  void pull_out(float* out,size_t n){
+    last_pull_ms.store(now_ms(),std::memory_order_relaxed);
     size_t got=rout.pop(out,n); if(got<n){ memset(out+got,0,(n-got)*4); underruns++; }
     if(low_db!=0) for(size_t i=0;i<n;i++) out[i]=lows.run(out[i]);
-    if(air_db>-90){ const float g=(float)pow(10.0,air_db/20); const double aa=1-exp(-1.0/(0.005*16000*R)), ar=1-exp(-1.0/(0.08*16000*R));
-      for(size_t i=0;i<n;i++){ float h=hp2.run(hp1.run(in[i])); adl[apos]=h; size_t rp=(apos+1)%adl.size(); float d=adl[rp]; apos=rp; // d = h delayed by adelay samples
-        double a=fabs(out[i]); aenv+=(a-aenv)*(a>aenv?aa:ar); float gate=(float)std::min(1.0,aenv/0.004); out[i]+=g*gate*d; } } }
+    if(air_db>-90){ const float g=(float)pow(10.0,air_db/20); const double aa=1-exp(-1.0/(0.005*16000*R)), ar=1-exp(-1.0/(0.08*16000*R)); const size_t w=wsamp.load(std::memory_order_acquire), msk=dryr.size()-1;
+      for(size_t i=0;i<n;i++){ size_t k=rsamp+i; float d=0; if(k>=adelay && k-adelay<w && w-(k-adelay)<dryr.size()) d=dryr[(k-adelay)&msk];
+        double a=fabs(out[i]); aenv+=(a-aenv)*(a>aenv?aa:ar); float gate=(float)std::min(1.0,aenv/0.004); out[i]+=g*gate*d; } }
+    rsamp+=n; }
+  void block(const float* in,float* out,size_t n){ push_in(in,n); pull_out(out,n); } // offline test
+  // worker thread: nobody reads the output -> drop input, reset state and re-arm the cushion, so the next listener starts cleanly
+  void go_idle(){ float t[4096]; while(rin.pop(t,4096)); if(!idle){ idle=true; while(rout.pop(t,4096)); std::vector<float> z(prefill_n,0.f); rout.push(z.data(),z.size()); eng.reset_state(); gain=1.0; rsamp=wsamp.load(); aenv=0; } }
   // slow makeup gain towards a target RMS on frames that contain speech-level signal; soft limiter at the end
   void apply_agc(float* y){
     double e=0; for(int i=0;i<FRAME_SAMPLES;i++) e+=(double)y[i]*y[i]; double rms_db=10*log10(e/FRAME_SAMPLES+1e-12);
@@ -117,28 +129,25 @@ struct Pipeline {
     memcpy(dry_tail,x+FRAME_SAMPLES-640,sizeof dry_tail);
     if(drv.on){ float t[FRAME_SAMPLES]; drv.run(y,t,FRAME_SAMPLES); memcpy(y,t,sizeof t); }
     std::vector<float> up((size_t)FRAME_SAMPLES*R); itp.run(y,FRAME_SAMPLES,up.data()); if(rout.push(up.data(),up.size())<up.size()) overruns++; return true; }
-  void start(){ th=std::thread([this]{ while(run){ if(!step()) std::this_thread::sleep_for(std::chrono::milliseconds(2)); } }); }
+  void start(){ last_pull_ms=now_ms(); th=std::thread([this]{ while(run){ if(now_ms()-last_pull_ms.load()>1500){ go_idle(); std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; } idle=false; if(!step()) std::this_thread::sleep_for(std::chrono::milliseconds(2)); } }); }
   void stop(){ run=false; if(th.joinable()) th.join(); }
 };
 
 // ---------- PipeWire glue
-struct Port {};
-struct App { pw_main_loop* loop; pw_filter* filter; Port *pin,*pout; Pipeline* pl; int rate; std::atomic<long> bad_rate{0}; };
-static void on_process(void* d, spa_io_position* pos){
-  App* a=(App*)d; uint32_t n=pos->clock.duration; float* in=(float*)pw_filter_get_dsp_buffer(a->pin,n); float* out=(float*)pw_filter_get_dsp_buffer(a->pout,n);
-  if(!out) return; if((int)pos->clock.rate.denom!=a->rate){ memset(out,0,n*4); a->bad_rate++; return; }
-  static const std::vector<float> zeros(16384,0.f); if(n>zeros.size()){ memset(out,0,n*4); return; }
-  a->pl->block(in?in:zeros.data(),out,n); } // unconnected input counts as silence
-static const pw_filter_events fev=[]{ pw_filter_events e{}; e.version=PW_VERSION_FILTER_EVENTS; e.process=on_process; return e; }();
+struct App { pw_main_loop* loop; pw_stream *cap,*play; Pipeline* pl; };
+static void cap_process(void* d){ App* a=(App*)d; pw_buffer* b=pw_stream_dequeue_buffer(a->cap); if(!b) return; spa_data* sd=&b->buffer->datas[0];
+  if(sd->data&&sd->chunk->size) a->pl->push_in((const float*)((uint8_t*)sd->data+sd->chunk->offset),sd->chunk->size/4); pw_stream_queue_buffer(a->cap,b); }
+static void play_process(void* d){ App* a=(App*)d; pw_buffer* b=pw_stream_dequeue_buffer(a->play); if(!b) return; spa_data* sd=&b->buffer->datas[0]; if(!sd->data){ pw_stream_queue_buffer(a->play,b); return; }
+  size_t n=sd->maxsize/4; if(b->requested&&b->requested<n) n=b->requested; static int dbg=0; if(getenv("NSF_DEBUG")&&dbg++<5) fprintf(stderr,"play: requested %lu maxsize %u n %zu\n",(unsigned long)b->requested,sd->maxsize,n); a->pl->pull_out((float*)sd->data,n); sd->chunk->offset=0; sd->chunk->stride=4; sd->chunk->size=n*4; pw_stream_queue_buffer(a->play,b); }
 static void on_signal(void* d,int){ pw_main_loop_quit(((App*)d)->loop); }
 
 int main(int argc,char** argv){
-  std::string bundle,name="gna-denoise",target,fin,fout; int rate=48000,threads=0; double latency=320; bool file=false, agc_on=false; double agc_t=-30, agc_m=15, dry=-100, air=-100, lows_db=0, drv_rt=0, drv_over=1.0;
+  std::string bundle,name="gna-denoise",capture,source="gna_mic",desc="GNA denoised microphone",fin,fout; int rate=48000,threads=0; double latency=320; bool file=false, agc_on=false; double agc_t=-30, agc_m=15, dry=-100, air=-100, lows_db=0, drv_rt=0, drv_over=1.0;
   for(int i=1;i<argc;i++){ std::string a=argv[i]; auto nx=[&]{ if(i+1>=argc){ fprintf(stderr,"missing value for %s\n",a.c_str()); exit(1);} return std::string(argv[++i]); };
     if(a=="--bundle") bundle=nx(); else if(a=="--rate") rate=atoi(nx().c_str()); else if(a=="--threads") threads=atoi(nx().c_str()); else if(a=="--name") name=nx();
-    else if(a=="--target") target=nx(); else if(a=="--latency-ms") latency=atof(nx().c_str()); else if(a=="--agc-target-db") agc_t=atof(nx().c_str()); else if(a=="--max-gain-db") agc_m=atof(nx().c_str()); else if(a=="--dry-db") dry=atof(nx().c_str()); else if(a=="--air-db") air=atof(nx().c_str()); else if(a=="--low-shelf-db") lows_db=atof(nx().c_str()); else if(a=="--dereverb") drv_rt=atof(nx().c_str()); else if(a=="--dereverb-over") drv_over=atof(nx().c_str()); else if(a=="--agc") agc_on=true; else if(a=="--file"){ file=true; fin=nx(); fout=nx(); }
+    else if(a=="--capture") capture=nx(); else if(a=="--source") source=nx(); else if(a=="--description") desc=nx(); else if(a=="--latency-ms") latency=atof(nx().c_str()); else if(a=="--agc-target-db") agc_t=atof(nx().c_str()); else if(a=="--max-gain-db") agc_m=atof(nx().c_str()); else if(a=="--dry-db") dry=atof(nx().c_str()); else if(a=="--air-db") air=atof(nx().c_str()); else if(a=="--low-shelf-db") lows_db=atof(nx().c_str()); else if(a=="--dereverb") drv_rt=atof(nx().c_str()); else if(a=="--dereverb-over") drv_over=atof(nx().c_str()); else if(a=="--agc") agc_on=true; else if(a=="--file"){ file=true; fin=nx(); fout=nx(); }
     else { fprintf(stderr,"unknown option %s\n",a.c_str()); return 1; } }
-  if(bundle.empty()||rate<16000||rate%16000){ fprintf(stderr,"usage: nsfilter --bundle DIR [--rate N*16000] [--threads N] [--name NAME] [--target NODE] [--latency-ms MS] | --file in.f32 out.f32\n"); return 1; }
+  if(bundle.empty()||rate<16000||rate%16000){ fprintf(stderr,"usage: nsfilter --bundle DIR --capture NODE --source NAME [--description TEXT] [--rate N*16000] [--threads N] [--latency-ms MS] | --file in.f32 out.f32\n"); return 1; }
   int R=rate/16000; size_t prefill=(size_t)(latency*1e-3*rate);
   if(file){ // offline: synchronous, big output ring, no prefill
     auto b=rdfile(fin); size_t n=b.size()/4; const float* x=(const float*)b.data(); Pipeline pl(R,(n/R+4*FRAME_SAMPLES)*R+(1<<16)); pl.dry_db=dry; pl.air_db=air; pl.low_db=lows_db; if(drv_rt>0) pl.drv.init(drv_rt,drv_over,-15,40); pl.setup_restore(0,rate); pl.agc=agc_on; pl.agc_target_db=agc_t; pl.agc_max_db=agc_m; if(!pl.eng.open(bundle,threads)) return 2;
@@ -149,18 +158,22 @@ int main(int argc,char** argv){
     FILE* f=fopen(fout.c_str(),"wb"); fwrite(all.data(),4,all.size(),f); fclose(f); std::sort(ft.begin(),ft.end());
     printf("offline: %zu in, %zu out samples, %zu frames, median frame %.1f ms, underruns(expected during warmup) %ld\n",n,all.size(),ft.size(),ft.empty()?0.0:ft[ft.size()/2],pl.underruns.load()); return 0; }
 
-  pw_init(&argc,&argv); Pipeline pl(R,(size_t)rate*2); pl.dry_db=dry; pl.air_db=air; pl.low_db=lows_db; if(drv_rt>0) pl.drv.init(drv_rt,drv_over,-15,40); pl.setup_restore(prefill,rate); pl.agc=agc_on; pl.agc_target_db=agc_t; pl.agc_max_db=agc_m; if(!pl.eng.open(bundle,threads)) return 2;
+  pw_init(&argc,&argv); Pipeline pl(R,(size_t)rate*2); pl.dry_db=dry; pl.air_db=air; pl.low_db=lows_db; if(drv_rt>0) pl.drv.init(drv_rt,drv_over,-15,40); pl.setup_restore(prefill,rate); pl.prefill_n=prefill; pl.agc=agc_on; pl.agc_target_db=agc_t; pl.agc_max_db=agc_m; if(!pl.eng.open(bundle,threads)) return 2;
   { std::vector<float> z(FRAME_SAMPLES,0.f),y(FRAME_SAMPLES); pl.eng.process(z.data(),y.data()); pl.eng.reset_state(); } // warm-up
   { std::vector<float> zeros(prefill,0.f); pl.rout.push(zeros.data(),zeros.size()); }
-  App app{}; app.pl=&pl; app.rate=rate; app.loop=pw_main_loop_new(nullptr);
+  App app{}; app.pl=&pl; app.loop=pw_main_loop_new(nullptr);
   pw_loop_add_signal(pw_main_loop_get_loop(app.loop),SIGINT,on_signal,&app); pw_loop_add_signal(pw_main_loop_get_loop(app.loop),SIGTERM,on_signal,&app);
-  char lat[64]; snprintf(lat,sizeof lat,"1024/%d",rate);
-  pw_properties* p=pw_properties_new(PW_KEY_NODE_NAME,name.c_str(),PW_KEY_NODE_DESCRIPTION,"GNA noise suppression",PW_KEY_MEDIA_TYPE,"Audio",PW_KEY_MEDIA_CATEGORY,"Filter",PW_KEY_MEDIA_ROLE,"DSP",PW_KEY_NODE_LATENCY,lat,nullptr);
-  if(target.empty()) pw_properties_set(p,PW_KEY_NODE_AUTOCONNECT,"false"); else pw_properties_set(p,PW_KEY_TARGET_OBJECT,target.c_str());
-  app.filter=pw_filter_new_simple(pw_main_loop_get_loop(app.loop),name.c_str(),p,&fev,&app);
-  app.pin=(Port*)pw_filter_add_port(app.filter,PW_DIRECTION_INPUT,PW_FILTER_PORT_FLAG_MAP_BUFFERS,sizeof(Port),pw_properties_new(PW_KEY_FORMAT_DSP,"32 bit float mono audio",PW_KEY_PORT_NAME,"input",nullptr),nullptr,0);
-  app.pout=(Port*)pw_filter_add_port(app.filter,PW_DIRECTION_OUTPUT,PW_FILTER_PORT_FLAG_MAP_BUFFERS,sizeof(Port),pw_properties_new(PW_KEY_FORMAT_DSP,"32 bit float mono audio",PW_KEY_PORT_NAME,"output",nullptr),nullptr,0);
-  if(pw_filter_connect(app.filter,PW_FILTER_FLAG_RT_PROCESS,nullptr,0)<0){ fprintf(stderr,"cannot connect the filter\n"); return 3; }
-  pl.start(); printf("nsfilter '%s' running at %d Hz, latency cushion %.0f ms\n",name.c_str(),rate,latency); fflush(stdout);
-  std::thread rep([&]{ long lu=0; while(pl.run){ for(int i=0;i<100&&pl.run;i++) std::this_thread::sleep_for(std::chrono::milliseconds(100)); long u=pl.underruns, bad=app.bad_rate; if(u!=lu||bad){ fprintf(stderr,"nsfilter: underruns %ld overruns %ld wrong-rate blocks %ld last frame %.1f ms\n",u,pl.overruns.load(),bad,pl.last_ms.load()); lu=u; } } });
-  pw_main_loop_run(app.loop); pl.stop(); rep.join(); pw_filter_destroy(app.filter); pw_main_loop_destroy(app.loop); pw_deinit(); return 0; }
+  char lat[64]; snprintf(lat,sizeof lat,"512/%d",rate); std::string grp="nsfilter-"+name;
+  static pw_stream_events cev{}, pev{}; cev.version=PW_VERSION_STREAM_EVENTS; cev.process=cap_process; pev.version=PW_VERSION_STREAM_EVENTS; pev.process=play_process;
+  pw_properties* cp=pw_properties_new(PW_KEY_MEDIA_TYPE,"Audio",PW_KEY_MEDIA_CATEGORY,"Capture",PW_KEY_MEDIA_ROLE,"Communication",PW_KEY_NODE_NAME,(name+"-capture").c_str(),PW_KEY_NODE_DESCRIPTION,(desc+" (input)").c_str(),PW_KEY_NODE_GROUP,grp.c_str(),PW_KEY_NODE_LATENCY,lat,"stream.dont-remix","true",nullptr);
+  if(!capture.empty()) pw_properties_set(cp,PW_KEY_TARGET_OBJECT,capture.c_str());
+  pw_properties* pp=pw_properties_new(PW_KEY_MEDIA_TYPE,"Audio",PW_KEY_MEDIA_CLASS,"Audio/Source",PW_KEY_NODE_NAME,source.c_str(),PW_KEY_NODE_DESCRIPTION,desc.c_str(),PW_KEY_NODE_GROUP,grp.c_str(),PW_KEY_NODE_LATENCY,lat,PW_KEY_AUDIO_CHANNELS,"1","audio.position","MONO",nullptr);
+  app.cap=pw_stream_new_simple(pw_main_loop_get_loop(app.loop),(name+"-capture").c_str(),cp,&cev,&app);
+  app.play=pw_stream_new_simple(pw_main_loop_get_loop(app.loop),source.c_str(),pp,&pev,&app);
+  uint8_t pb[1024]; spa_pod_builder bld=SPA_POD_BUILDER_INIT(pb,sizeof pb); spa_audio_info_raw info{}; info.format=SPA_AUDIO_FORMAT_F32; info.channels=1; info.rate=rate; info.position[0]=SPA_AUDIO_CHANNEL_MONO;
+  const spa_pod* params[1]={spa_format_audio_raw_build(&bld,SPA_PARAM_EnumFormat,&info)};
+  if(pw_stream_connect(app.cap,PW_DIRECTION_INPUT,PW_ID_ANY,(pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT|PW_STREAM_FLAG_MAP_BUFFERS|PW_STREAM_FLAG_RT_PROCESS),params,1)<0){ fprintf(stderr,"cannot connect the capture stream\n"); return 3; }
+  if(pw_stream_connect(app.play,PW_DIRECTION_OUTPUT,PW_ID_ANY,(pw_stream_flags)(PW_STREAM_FLAG_MAP_BUFFERS|PW_STREAM_FLAG_RT_PROCESS),params,1)<0){ fprintf(stderr,"cannot connect the playback stream\n"); return 3; }
+  pl.start(); printf("nsfilter: %s -> virtual microphone '%s' at %d Hz, latency cushion %.0f ms\n",capture.empty()?"default source":capture.c_str(),source.c_str(),rate,latency); fflush(stdout);
+  std::thread rep([&]{ long lu=0; while(pl.run){ for(int i=0;i<100&&pl.run;i++) std::this_thread::sleep_for(std::chrono::milliseconds(100)); long u=pl.underruns; if(u!=lu){ fprintf(stderr,"nsfilter: underruns %ld overruns %ld last frame %.1f ms\n",u,pl.overruns.load(),pl.last_ms.load()); lu=u; } } });
+  pw_main_loop_run(app.loop); pl.stop(); rep.join(); pw_stream_destroy(app.cap); pw_stream_destroy(app.play); pw_main_loop_destroy(app.loop); pw_deinit(); return 0; }
