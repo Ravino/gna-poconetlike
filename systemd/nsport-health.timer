@@ -1,0 +1,7 @@
+[Unit]
+Description=nsport health log every 30 min
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30min
+[Install]
+WantedBy=timers.target
