@@ -70,3 +70,6 @@ Dry path: the network also removes quiet speech, so nsfilter adds the original s
 aligned by the model delay. On a 5-minute recording this cut the loss on quiet windows from -15 dB to -8 dB and on the
 loudest (transient) windows from -53 dB to -12 dB. `--dry-db -100` turns it off. Pre-gain on the input did not change what
 the model keeps (checked with +6/+12/+18 dB), so there is none.
+
+Update after listening tests: the first variant (no AGC, no dry mix) sounded better and had no overload, so both are now
+off by default and enabled with `--agc` and `--dry-db N`.
