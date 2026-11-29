@@ -75,6 +75,12 @@ Final Scarlett preset (chosen by ear 2026-11-29): `--air-db -2 --low-shelf-db 6 
 studio chain with presence +3 dB at 3.2 kHz and velvet +1.5 dB at 250 Hz; a parallel "density" stage sounded cottony on Scarlett and
 was removed (it stays in the headset chain). Microphone names: `Scarlett/Headset/Laptop - Studio (GNA)` and `... - Denoise only (GNA)`.
 
+### Reference preset (etalon, 2026-11-29)
+User-approved Scarlett voice: `pipewire/70-scarlett-input1-studio.conf.ETALON`. Differences from the morning preset: warm shelf 150 Hz +5.5,
+extra `deep` peak 105 Hz Q0.9 +5.5, mud -4.5 dB @350, presence +2.5 dB @4 kHz, de-ess -1.5 dB @6.8k, air shelf 10k +3.5, RNNoise bypass node,
+`--rt` OFF (it removes the >8 kHz band, cause not yet found). Experiments start from this file; roll back with `cp` and a pipewire + gna-mic restart
+(restart gna-mic@* after every pipewire restart, then re-link the monitor).
+
 ### Permanent setup (user systemd units and PipeWire config)
 
 - `systemd/gna-mic@.service` is a template; instance `NAME` reads `~/.config/nsport/NAME.env` (copies in `systemd/env/`): `CAPTURE`
