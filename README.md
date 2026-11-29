@@ -60,3 +60,8 @@ input is treated as silence. Offline check without PipeWire: `--file in48.f32 ou
 2048 samples of pipeline fill plus the model delay). Measured: live pass-through of speech works, no underruns or overruns;
 offline SI-SDR against clean speech 15.37 dB versus 15.49 dB for the 16 kHz tool (difference is the 3:1 resampler).
 A pure tone is suppressed by the model as non-speech, so use speech to test.
+
+Makeup gain and idle: the network lowers speech by about 8-10 dB (same in the float model), so nsfilter applies a slow AGC
+after it (`--agc-target-db -30`, `--max-gain-db 15`, soft limiter at 0.8..1.0, `--no-agc` to disable). On 60 s of real
+speech it adds +7.2 dB on speech windows. Frames of digital silence skip the network. Default cushion is now 320 ms
+(`--latency-ms`), up from 240 ms, to ride out CPU scheduling spikes.
