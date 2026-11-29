@@ -67,7 +67,7 @@ Processing stages (all measured on real recordings, chosen by ear):
   speech always has loud neighbours. Input leveller `--pre-agc TARGET_DB` (e.g. -30, up to +15 dB) lifts a quiet voice before the model
   when stepping away from the microphone, but it also lifts the surroundings. Both are implemented, tested and OFF in the final
   preset (listening: words came out ragged).
-- Latency cushion: keep `--latency-ms 320`. With 250 the aligned band above 8 kHz is gated out (8-12 kHz fell from -10 dB to -56 dB).
+- RT priority: `--rt 10` asks RTKit (DBus, no limits.d change) for nice -15 on the process and SCHED_FIFO 10 on the worker; under 24 busy loops underruns dropped from 566 to 17 in 25 s. Latency cushion: keep `--latency-ms 320`. With 250 the aligned band above 8 kHz is gated out (8-12 kHz fell from -10 dB to -56 dB).
 - Off by default and not used: `--agc` (slow makeup gain towards -30 dBFS, soft limiter) and `--dry-db N` (parallel dry mix);
   both sounded overloaded in listening tests.
 
