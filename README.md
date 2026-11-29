@@ -73,3 +73,13 @@ the model keeps (checked with +6/+12/+18 dB), so there is none.
 
 Update after listening tests: the first variant (no AGC, no dry mix) sounded better and had no overload, so both are now
 off by default and enabled with `--agc` and `--dry-db N`.
+
+## Permanent setup (user systemd units)
+
+`systemd/` holds four units, copied to `~/.config/systemd/user/` and enabled: `gna-denoise-headset`, `gna-denoise-laptop`
+(run `scripts/nsmic.sh`: one nsfilter plus a loop that keeps the microphone and the virtual-microphone links in place, also
+after unplug/replug) and `gna-mic-headset`, `gna-mic-laptop` (`pw-loopback` that exposes the filter output as a normal
+`Audio/Source`). Applications now see two extra microphones: "Headset microphone (GNA denoise)" (`gna_mic_headset`) and
+"Laptop microphone (GNA denoise)" (`gna_mic_laptop`). The system default source is not changed. Scarlett is not wired yet.
+Reinstall: `cp systemd/*.service ~/.config/systemd/user/ && systemctl --user daemon-reload`.
+Both instances share the one GNA; frames of digital silence are skipped.
