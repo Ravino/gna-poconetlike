@@ -1,0 +1,7 @@
+Live test 2026-11-29: PRO X headset mic -> gna-denoise (CPU+GNA) -> headset headphones, 416 s recorded.
+Pipeline delay measured 279 ms (240 ms cushion + model + resampling). Underruns 5 in ~7 min, overruns 0, frame 53-59 ms.
+Level (windows of 100 ms): loud speech windows raw -39.0 dBFS -> denoised -48.7 (-9.6 dB); mid -9.5 dB; quiet unchanged.
+Raw mic is hot: 103 samples at full scale, peak 1.00.
+Same 60 s of real speech through the 16 kHz tools: float model -36.4 dBFS, hybrid -36.4 dBFS (input -28.4); hybrid vs float SNR 40.2 dB.
+So the level drop is the model's own behaviour, not GNA or the pipeline. Float frame 6.4 ms, hybrid 56 ms.
+Audio files are in data/live/<time>/ (not tracked).
