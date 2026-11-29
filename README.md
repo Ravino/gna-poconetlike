@@ -63,8 +63,17 @@ Processing stages (all measured on real recordings, chosen by ear):
 - Room-reverb suppression `--dereverb RT60 --dereverb-over X`: spectral subtraction of the late tail with an exponential decay model
   (512-point STFT at 16 kHz). On speech with a synthetic RIR (RT60 0.5 s) it gains only 0.6-0.9 dB SI-SDR, the audible effect was
   judged good by listening.
+- Keyboard clicks `--declick DB` (12 works): a short burst far above both neighbours (20-80 ms away) is pulled down to the neighbour level;
+  speech always has loud neighbours. Input leveller `--pre-agc TARGET_DB` (e.g. -30, up to +15 dB) lifts a quiet voice before the model
+  when stepping away from the microphone, but it also lifts the surroundings. Both are implemented, tested and OFF in the final
+  preset (listening: words came out ragged).
+- Latency cushion: keep `--latency-ms 320`. With 250 the aligned band above 8 kHz is gated out (8-12 kHz fell from -10 dB to -56 dB).
 - Off by default and not used: `--agc` (slow makeup gain towards -30 dBFS, soft limiter) and `--dry-db N` (parallel dry mix);
   both sounded overloaded in listening tests.
+
+Final Scarlett preset (chosen by ear 2026-11-29): `--air-db -2 --low-shelf-db 6 --dereverb 0.5 --dereverb-over 1.5`, latency 320 ms,
+studio chain with presence +3 dB at 3.2 kHz and velvet +1.5 dB at 250 Hz; a parallel "density" stage sounded cottony on Scarlett and
+was removed (it stays in the headset chain). Microphone names: `Scarlett/Headset/Laptop - Studio (GNA)` and `... - Denoise only (GNA)`.
 
 ### Permanent setup (user systemd units and PipeWire config)
 
