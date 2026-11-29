@@ -143,9 +143,9 @@ struct Pipeline {
     size_t got=rout.pop(out,n); if(got<n){ memset(out+got,0,(n-got)*4); underruns++; }
     if(low_db!=0) for(size_t i=0;i<n;i++) out[i]=lows.run(out[i]);
     if(air_db>-90){ const float g=(float)pow(10.0,air_db/20); const double aa=1-exp(-1.0/(0.005*16000*R)), ar=1-exp(-1.0/(0.08*16000*R)); const size_t w=wsamp.load(std::memory_order_acquire), msk=dryr.size()-1;
-      for(size_t i=0;i<n;i++){ size_t k=rsamp+i; float d=0; if(k>=adelay && k-adelay<w && w-(k-adelay)<dryr.size()) d=dryr[(k-adelay)&msk]*pgain_a.load(std::memory_order_relaxed);
+      for(size_t i=0;i<n;i++){ size_t k=rsamp+std::min(i,got); float d=0; if(k>=adelay && k-adelay<w && w-(k-adelay)<dryr.size()) d=dryr[(k-adelay)&msk]*pgain_a.load(std::memory_order_relaxed);
         double a=fabs(out[i]); aenv+=(a-aenv)*(a>aenv?aa:ar); float gate=(float)std::min(1.0,aenv/0.004); out[i]+=g*gate*d; } }
-    rsamp+=n; }
+    rsamp+=got; } // only really consumed samples advance the alignment, an underrun must not shift the air band
   void block(const float* in,float* out,size_t n){ push_in(in,n); pull_out(out,n); } // offline test
   // worker thread: nobody reads the output -> drop input, reset state and re-arm the cushion, so the next listener starts cleanly
   void go_idle(){ float t[4096]; while(rin.pop(t,4096)); if(!idle){ idle=true; while(rout.pop(t,4096)); std::vector<float> z(prefill_n,0.f); rout.push(z.data(),z.size()); eng.reset_state(); gain=1.0; rsamp=wsamp.load(); aenv=0; } }
