@@ -83,3 +83,9 @@ after unplug/replug) and `gna-mic-headset`, `gna-mic-laptop` (`pw-loopback` that
 "Laptop microphone (GNA denoise)" (`gna_mic_laptop`). The system default source is not changed. Scarlett is not wired yet.
 Reinstall: `cp systemd/*.service ~/.config/systemd/user/ && systemctl --user daemon-reload`.
 Both instances share the one GNA; frames of digital silence are skipped.
+
+Restore stage (`--air-db`, `--low-shelf-db`): the model works at 16 kHz, so its output has nothing above 8 kHz and about
+6-8 dB less low end than RNNoise-based chains (measured on Scarlett recordings: 8-20 kHz at -45 dB, 50-200 Hz at -4 dB versus
++3 dB). `--air-db G` brings back the band above 8 kHz from the aligned input (4th-order high-pass, gated by the denoised
+signal), `--low-shelf-db G` adds a low shelf at 250 Hz. With `--air-db -2 --low-shelf-db 6` the offline spectrum on a Scarlett
+recording is within 5 dB of the unprocessed one everywhere. Both are off by default.
