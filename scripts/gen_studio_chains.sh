@@ -12,6 +12,7 @@ gen 72-studio-laptop.conf studio_laptop "Laptop - Studio (GNA)" gna_mic_laptop
 python3 - "$D/71-studio-headset.conf" <<'PY'
 import sys
 p=sys.argv[1]; s=open(p).read()
+if 'name = dens' in s: sys.exit(0)  # master chain already has the density stage
 node='''          { type = ladspa name = dens plugin = lsp-plugins-ladspa label = "http://lsp-plug.in/plugins/ladspa/compressor_mono"
             control = { "Attack threshold (G)" = 0.05 "Ratio" = 6.0 "Attack time (ms)" = 10.0 "Release time (ms)" = 120.0 "Makeup gain (G)" = 2.0 "Dry/Wet balance (%)" = 40.0 } }
 '''
