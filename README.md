@@ -99,3 +99,8 @@ Room-reverb suppression (`--dereverb RT60 --dereverb-over X`): spectral subtract
 model, 512-point STFT at 16 kHz on the model output (adds 24 ms). On 41 s of speech convolved with a synthetic RIR (RT60 0.5 s)
 it raised SI-SDR against the clean speech by only 0.6-0.9 dB over the model alone (0.7 dB -> 1.3-1.6 dB); the model itself
 lowers SI-SDR on reverberant input (3.7 -> 0.7 dB). Judge by ear: `scripts/scarlett_mode.sh dereverb|fixed|monitor on|off`.
+
+Final Scarlett setup: the chain config `70-scarlett-input1-studio.conf` no longer contains RNNoise (original saved in
+`~/.config/pipewire/backup/`), presence +2.5 dB at 3.2 kHz and air +3 dB, chosen by ear; the GNA service feeds it. If the service is
+down, WirePlumber links the raw microphone to the chain. `scripts/nsscarlett.sh` only keeps the links; test feed from another mic:
+`scripts/scarlett_mode.sh source headset` (and `source scarlett` to go back), `monitor on|off` for the headphones.
