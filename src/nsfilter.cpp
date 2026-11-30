@@ -123,7 +123,7 @@ static void rt_thread_fifo(){ if(!g_rt) return; struct rlimit rl={190000,190000}
 // ---------- denoising pipeline: graph-rate samples in -> graph-rate samples out
 struct Pipeline {
   int R; HybridEngine eng; Decimator dec; Interpolator itp; Ring rin, rout; std::atomic<bool> run{true}; std::thread th;
-  std::atomic<long> underruns{0}, overruns{0}, frames{0}; std::atomic<double> last_ms{0}; std::vector<float> scratch;
+  std::atomic<long> underruns{0}, overruns{0}, frames{0}, air_miss{0}; std::atomic<double> last_ms{0}; std::vector<float> scratch;
   double agc_target_db=-30, agc_max_db=15; bool agc=false; double gain=1.0; std::atomic<long> skipped{0}; double dry_db=-100; float dry_tail[640]={0}; Dereverb drv; Declick dcl;
   // input leveller (before the model): slow gain towards a target frame RMS so that stepping away from the microphone changes the level less
   double pre_target=0, pre_max=15, pre_floor=-58; bool pre_on=false; double pgain=1.0; std::atomic<float> pgain_a{1.f};
@@ -143,8 +143,10 @@ struct Pipeline {
     size_t got=rout.pop(out,n); if(got<n){ memset(out+got,0,(n-got)*4); underruns++; }
     if(low_db!=0) for(size_t i=0;i<n;i++) out[i]=lows.run(out[i]);
     if(air_db>-90){ const float g=(float)pow(10.0,air_db/20); const double aa=1-exp(-1.0/(0.005*16000*R)), ar=1-exp(-1.0/(0.08*16000*R)); const size_t w=wsamp.load(std::memory_order_acquire), rs=rsamp.load(std::memory_order_relaxed), msk=dryr.size()-1;
-      for(size_t i=0;i<n;i++){ size_t k=rs+std::min(i,got); float d=0; if(k>=adelay && k-adelay<w && w-(k-adelay)<dryr.size()) d=dryr[(k-adelay)&msk]*pgain_a.load(std::memory_order_relaxed);
-        double a=fabs(out[i]); aenv+=(a-aenv)*(a>aenv?aa:ar); float gate=(float)std::min(1.0,aenv/0.004); out[i]+=g*gate*d; } }
+      long miss=0;
+      for(size_t i=0;i<n;i++){ size_t k=rs+std::min(i,got); float d=0; if(k>=adelay && !(k-adelay<w && w-(k-adelay)<dryr.size())) miss++; if(k>=adelay && k-adelay<w && w-(k-adelay)<dryr.size()) d=dryr[(k-adelay)&msk]*pgain_a.load(std::memory_order_relaxed);
+        double a=fabs(out[i]); aenv+=(a-aenv)*(a>aenv?aa:ar); float gate=(float)std::min(1.0,aenv/0.004); out[i]+=g*gate*d; }
+      if(miss) air_miss+=miss; }
     rsamp.store(rsamp.load(std::memory_order_relaxed)+got,std::memory_order_relaxed); } // only really consumed samples advance the alignment, an underrun must not shift the air band
   void block(const float* in,float* out,size_t n){ push_in(in,n); pull_out(out,n); } // offline test
   // worker thread: nobody reads the output -> drop input, reset state and re-arm the cushion, so the next listener starts cleanly
@@ -218,5 +220,5 @@ int main(int argc,char** argv){
   if(pw_stream_connect(app.cap,PW_DIRECTION_INPUT,PW_ID_ANY,(pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT|PW_STREAM_FLAG_MAP_BUFFERS|PW_STREAM_FLAG_RT_PROCESS),params,1)<0){ fprintf(stderr,"cannot connect the capture stream\n"); return 3; }
   if(pw_stream_connect(app.play,PW_DIRECTION_OUTPUT,PW_ID_ANY,(pw_stream_flags)(PW_STREAM_FLAG_MAP_BUFFERS|PW_STREAM_FLAG_RT_PROCESS),params,1)<0){ fprintf(stderr,"cannot connect the playback stream\n"); return 3; }
   pl.start(); printf("nsfilter: %s -> virtual microphone '%s' at %d Hz, latency cushion %.0f ms\n",capture.empty()?"default source":capture.c_str(),source.c_str(),rate,latency); fflush(stdout);
-  std::thread rep([&]{ long lu=0; while(pl.run){ for(int i=0;i<100&&pl.run;i++) std::this_thread::sleep_for(std::chrono::milliseconds(100)); long u=pl.underruns; if(u!=lu){ fprintf(stderr,"nsfilter: underruns %ld overruns %ld last frame %.1f ms\n",u,pl.overruns.load(),pl.last_ms.load()); lu=u; } } });
+  std::thread rep([&]{ long lu=0; while(pl.run){ for(int i=0;i<100&&pl.run;i++) std::this_thread::sleep_for(std::chrono::milliseconds(100)); static long lm=0; long m=pl.air_miss; if(m!=lm){ fprintf(stderr,"nsfilter: air alignment lost for %ld samples\n",m-lm); lm=m; } long u=pl.underruns; if(u!=lu){ fprintf(stderr,"nsfilter: underruns %ld overruns %ld last frame %.1f ms\n",u,pl.overruns.load(),pl.last_ms.load()); lu=u; } } });
   pw_main_loop_run(app.loop); pl.stop(); rep.join(); pw_stream_destroy(app.cap); pw_stream_destroy(app.play); pw_main_loop_destroy(app.loop); pw_deinit(); return 0; }
