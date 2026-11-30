@@ -40,6 +40,8 @@ struct Biquad { double b0=1,b1=0,b2=0,a1=0,a2=0,z1=0,z2=0;
   void highpass(double fs,double f,double Q){ double w=2*M_PI*f/fs,c=cos(w),a=sin(w)/(2*Q); set((1+c)/2,-(1+c),(1+c)/2,1+a,-2*c,1-a); }
   void lowshelf(double fs,double f,double gdb,double S=1.0){ double A=pow(10,gdb/40),w=2*M_PI*f/fs,c=cos(w),sn=sin(w),al=sn/2*sqrt((A+1/A)*(1/S-1)+2),sq=2*sqrt(A)*al;
     set(A*((A+1)-(A-1)*c+sq),2*A*((A-1)-(A+1)*c),A*((A+1)-(A-1)*c-sq),(A+1)+(A-1)*c+sq,-2*((A-1)+(A+1)*c),(A+1)+(A-1)*c-sq); }
+  void highshelf(double fs,double f,double gdb,double S=1.0){ double A=pow(10,gdb/40),w=2*M_PI*f/fs,c=cos(w),sn=sin(w),al=sn/2*sqrt((A+1/A)*(1/S-1)+2),sq=2*sqrt(A)*al;
+    set(A*((A+1)+(A-1)*c+sq),-2*A*((A-1)+(A+1)*c),A*((A+1)+(A-1)*c-sq),(A+1)-(A-1)*c+sq,2*((A-1)-(A+1)*c),(A+1)-(A-1)*c-sq); }
   float run(float x){ double y=b0*x+z1; z1=b1*x-a1*y+z2; z2=b2*x-a2*y; return (float)y; } };
 
 // ---------- late-reverberation suppression (spectral subtraction with an exponential decay model), runs at 16 kHz on the model output
@@ -129,8 +131,12 @@ struct Pipeline {
   double pre_target=0, pre_max=15, pre_floor=-58; bool pre_on=false; double pgain=1.0; std::atomic<float> pgain_a{1.f};
   // restore stage: the model works at 16 kHz and thins the lows, so the band above 8 kHz comes back from the aligned input (gated by the denoised signal) and the lows get a shelf
   double air_db=-100, low_db=0, low_hz=250; Biquad hp1,hp2,lows; std::vector<float> dryr; std::atomic<size_t> wsamp{0}, rsamp{0}; size_t adelay=0; double aenv=0;
-  std::atomic<double> last_pull_ms{0}; size_t prefill_n=0; bool idle=false;
-  void setup_restore(size_t prefill,int rate){ if(air_db>-90){ adelay=prefill+(size_t)640*R+(size_t)2*(32*R)*1+(drv.on?(size_t)(Dereverb::NF-Dereverb::HOP)*R:0); dryr.assign(1<<17,0.f); hp1.highpass(rate,8000,0.541); hp2.highpass(rate,8000,1.307); } if(low_db!=0) lows.lowshelf(rate,low_hz,low_db); }
+  std::atomic<double> last_pull_ms{0}; size_t prefill_n=0; bool idle=false; bool fresh=true;
+  // clock-drift servo: the capture and playback clocks differ by ~100-200 ppm, so the output queue would creep up or drain; its slow average is held at the level seen after the first listener
+  double sv_avg=0, sv_ref=-1, sv_acc=0; long sv_calls=0; std::atomic<float> sv_ppm{0}; std::atomic<long> backlog_drops{0}, in_drops{0}; std::atomic<double> backlog_ms{0};
+  // distance compensation: a quiet voice (speaker far from the microphone) loses lows and highs, so shelves follow the slowly tracked voice level
+  double dc_b=0, dc_t=0, dc_ref=-31, dc_range=10, dc_lv=-80, dc_ts=0, dc_last=-1, dc_hold_ms=1000; int dc_quiet=0; Biquad dc_hp, dc_lo, dc_hi; std::atomic<float> dc_tgt{0};
+  void setup_restore(size_t prefill,int rate){ if(air_db>-90){ adelay=prefill+(size_t)640*R+(size_t)2*(32*R)*1+(drv.on?(size_t)(Dereverb::NF-Dereverb::HOP)*R:0); dryr.assign(1<<17,0.f); hp1.highpass(rate,8000,0.541); hp2.highpass(rate,8000,1.307); } if(low_db!=0) lows.lowshelf(rate,low_hz,low_db); dc_hp.highpass(16000,150,0.707); }
   Pipeline(int r,size_t out_cap):R(r),dec(r),itp(r),rin(1<<17),rout(out_cap),scratch(16384){}
   // realtime side: n samples in, n samples out (silence while the pipeline has nothing yet)
   // capture side (realtime): n graph-rate samples in
@@ -140,17 +146,27 @@ struct Pipeline {
   // playback side (realtime): n graph-rate samples out (silence while the pipeline has nothing yet)
   void pull_out(float* out,size_t n){
     last_pull_ms.store(now_ms(),std::memory_order_relaxed);
-    size_t got=rout.pop(out,n); if(got<n){ memset(out+got,0,(n-got)*4); underruns++; }
+    if(fresh){ fresh=false; // first listener: whatever was produced before it appeared is a standing backlog (extra latency), drop it down to the cushion; the output counter counts the dropped samples as consumed
+      sv_ref=-1; sv_calls=0; sv_acc=0; sv_avg=(double)prefill_n; size_t q=rout.size(); if(q>prefill_n){ size_t drop=q-prefill_n; float t[4096]; while(drop){ size_t m=std::min<size_t>(drop,4096); size_t g=rout.pop(t,m); if(!g) break; drop-=g; rsamp.store(rsamp.load(std::memory_order_relaxed)+g,std::memory_order_relaxed); } } }
+    { size_t q0=rout.size(), slack=(size_t)(0.2*16000.0*R); if(prefill_n&&q0>prefill_n+slack){ size_t drop=q0-prefill_n; float t[4096]; size_t dropped=0; while(drop){ size_t m=std::min<size_t>(drop,4096); size_t g=rout.pop(t,m); if(!g) break; drop-=g; dropped+=g; } rsamp.store(rsamp.load(std::memory_order_relaxed)+dropped,std::memory_order_relaxed); sv_ref=-1; sv_calls=0; sv_acc=0; sv_avg=(double)prefill_n; backlog_drops++; backlog_ms=dropped*1000.0/(16000.0*R); } } // recovery after a stall: drop the old part of the output backlog
+    int sv_extra=0; { double q=(double)rout.size(); sv_avg+=(q-sv_avg)*0.002; if(++sv_calls==700) sv_ref=(double)prefill_n-0.5*FRAME_SAMPLES*R; /* steady level: the cushion minus half a frame of batching */
+      if(sv_ref>=0){ double err_ms=(sv_avg-sv_ref)*1000.0/(16000.0*R); double ppm=std::min(1500.0,std::max(-1500.0,err_ms*30.0)); sv_ppm.store((float)ppm,std::memory_order_relaxed);
+        sv_acc+=(double)n*ppm*1e-6; if(sv_acc>=1){ sv_extra=1; sv_acc-=1; } else if(sv_acc<=-1){ sv_extra=-1; sv_acc+=1; } } }
+    size_t want=(sv_extra<0&&n>1)?n-1:n, got=rout.pop(out,want);
+    if(got<want){ memset(out+got,0,(want-got)*4); underruns++; }
+    if(want<n) out[n-1]=out[n-2]; // servo: repeat one sample, the queue grows by one
+    if(sv_extra>0){ float d; got+=rout.pop(&d,1); } // servo: skip one sample, the queue shrinks by one
     if(low_db!=0) for(size_t i=0;i<n;i++) out[i]=lows.run(out[i]);
     if(air_db>-90){ const float g=(float)pow(10.0,air_db/20); const double aa=1-exp(-1.0/(0.005*16000*R)), ar=1-exp(-1.0/(0.08*16000*R)); const size_t w=wsamp.load(std::memory_order_acquire), rs=rsamp.load(std::memory_order_relaxed), msk=dryr.size()-1;
       long miss=0;
       for(size_t i=0;i<n;i++){ size_t k=rs+std::min(i,got); float d=0; if(k>=adelay && !(k-adelay<w && w-(k-adelay)<dryr.size())) miss++; if(k>=adelay && k-adelay<w && w-(k-adelay)<dryr.size()) d=dryr[(k-adelay)&msk]*pgain_a.load(std::memory_order_relaxed);
         double a=fabs(out[i]); aenv+=(a-aenv)*(a>aenv?aa:ar); float gate=(float)std::min(1.0,aenv/0.004); out[i]+=g*gate*d; }
       if(miss) air_miss+=miss; }
+    if(dc_b!=0||dc_t!=0){ float t=dc_tgt.load(std::memory_order_relaxed); if(fabsf(t-(float)dc_last)>0.01f){ dc_lo.lowshelf(16000.0*R,150,t*dc_b); dc_hi.highshelf(16000.0*R,3000,t*dc_t); dc_last=t; } for(size_t i=0;i<n;i++) out[i]=dc_hi.run(dc_lo.run(out[i])); }
     rsamp.store(rsamp.load(std::memory_order_relaxed)+got,std::memory_order_relaxed); } // only really consumed samples advance the alignment, an underrun must not shift the air band
   void block(const float* in,float* out,size_t n){ push_in(in,n); pull_out(out,n); } // offline test
   // worker thread: nobody reads the output -> drop input, reset state and re-arm the cushion, so the next listener starts cleanly
-  void go_idle(){ float t[4096]; while(rin.pop(t,4096)); rsamp.store(wsamp.load(std::memory_order_acquire),std::memory_order_relaxed); /* idle: keep the output counter on the input counter, so the first listener after a long sleep starts aligned */ if(!idle){ idle=true; while(rout.pop(t,4096)); std::vector<float> z(prefill_n,0.f); rout.push(z.data(),z.size()); eng.reset_state(); gain=1.0; aenv=0; } }
+  void go_idle(){ float t[4096]; fresh=true; while(rin.pop(t,4096)); rsamp.store(wsamp.load(std::memory_order_acquire),std::memory_order_relaxed); /* idle: keep the output counter on the input counter, so the first listener after a long sleep starts aligned */ if(!idle){ idle=true; while(rout.pop(t,4096)); std::vector<float> z(prefill_n,0.f); rout.push(z.data(),z.size()); eng.reset_state(); gain=1.0; aenv=0; } }
   // slow makeup gain towards a target RMS on frames that contain speech-level signal; soft limiter at the end
   void apply_agc(float* y){
     double e=0; for(int i=0;i<FRAME_SAMPLES;i++) e+=(double)y[i]*y[i]; double rms_db=10*log10(e/FRAME_SAMPLES+1e-12);
@@ -159,14 +175,17 @@ struct Pipeline {
     for(int i=0;i<FRAME_SAMPLES;i++){ double v=y[i]*gain; y[i]=(float)(fabs(v)<0.8?v:copysign(0.8+0.2*tanh((fabs(v)-0.8)/0.2),v)); } }
   // worker side: process one frame if enough input is queued
   bool step(){
-    if(rin.size()<(size_t)FRAME_SAMPLES) return false; float x[FRAME_SAMPLES], y[FRAME_SAMPLES]; rin.pop(x,FRAME_SAMPLES);
+    if(rin.size()<(size_t)FRAME_SAMPLES) return false; float x[FRAME_SAMPLES], y[FRAME_SAMPLES];
+    if(rin.size()>(size_t)(4*FRAME_SAMPLES)){ size_t extra=rin.size()-(size_t)(2*FRAME_SAMPLES); float tmp[FRAME_SAMPLES]; while(extra>=(size_t)FRAME_SAMPLES){ rin.pop(tmp,FRAME_SAMPLES); extra-=FRAME_SAMPLES; } in_drops++; } // catching up after a stall
+    rin.pop(x,FRAME_SAMPLES);
     float mx=0; for(int i=0;i<FRAME_SAMPLES;i++) mx=std::max(mx,fabsf(x[i]));
+    if(dc_b!=0||dc_t!=0){ double e=0; for(int i=0;i<FRAME_SAMPLES;i++){ float v=dc_hp.run(x[i]); e+=(double)v*v; } double rdb=10*log10(e/FRAME_SAMPLES+1e-12); dc_lv=std::max(rdb,dc_lv-0.2); if(rdb>-50) dc_quiet=0; else if(dc_quiet<1000) dc_quiet++; double tt=dc_quiet*FRAME_MS>dc_hold_ms?0.0:std::min(1.0,std::max(0.0,(dc_ref-dc_lv)/dc_range)); dc_ts+=(tt-dc_ts)*(tt<dc_ts?0.5:0.1); dc_tgt.store((float)dc_ts,std::memory_order_relaxed); }
     if(pre_on&&mx>=1e-6f){ double e=0; for(int i=0;i<FRAME_SAMPLES;i++) e+=(double)x[i]*x[i]; double rdb=10*log10(e/FRAME_SAMPLES+1e-12);
       if(rdb>pre_floor){ double want=std::min(std::max(pre_target-rdb,0.0),pre_max), g=pow(10.0,want/20); pgain+=(g-pgain)*(g<pgain?0.5:0.12); }
       else pgain+=(1.0-pgain)*0.02;
       static float pg_prev=1.f; float g0=pg_prev, g1=(float)pgain; for(int i=0;i<FRAME_SAMPLES;i++){ float gg=g0+(g1-g0)*(float)i/FRAME_SAMPLES; float v=x[i]*gg; x[i]=fabsf(v)<0.9f?v:copysignf(0.9f+0.1f*tanhf((fabsf(v)-0.9f)/0.1f),v); } pg_prev=g1; pgain_a.store(g1,std::memory_order_relaxed); }
     if(mx<1e-6f){ memset(y,0,sizeof y); skipped++; last_ms=0; } // digital silence: nothing to denoise, skip the network
-    else { double t0=now_ms(); eng.process(x,y); last_ms=now_ms()-t0; frames++;
+    else { double t0=now_ms(); eng.process(x,y); last_ms=now_ms()-t0; frames++; if(last_ms>100){ static int nslow=0; if(nslow++<300) fprintf(stderr,"nsfilter: slow frame %.0f ms (cpu segments %.0f, gna %.0f)\n",(double)last_ms,eng.c_ms,eng.g_ms); }
       // parallel dry path: the model removes quiet speech together with the noise, so add the original back, aligned by the model delay (640 samples)
       if(dry_db>-90){ const float k=(float)pow(10.0,dry_db/20); for(int i=0;i<FRAME_SAMPLES;i++) y[i]+=k*(i<640?dry_tail[i]:x[i-640]); }
       if(agc) apply_agc(y); }
@@ -187,15 +206,15 @@ static void play_process(void* d){ App* a=(App*)d; pw_buffer* b=pw_stream_dequeu
 static void on_signal(void* d,int){ pw_main_loop_quit(((App*)d)->loop); }
 
 int main(int argc,char** argv){
-  std::string bundle,name="gna-denoise",capture,source="gna_mic",desc="GNA denoised microphone",fin,fout; int rate=48000,threads=0; double latency=320; bool file=false, agc_on=false; double agc_t=-30, agc_m=15, dry=-100, air=-100, lows_db=0, drv_rt=0, drv_over=1.0, dcl_db=0, pre_db=0;
+  double pre_max_db=15, dc_bass=0, dc_treb=0, dc_ref_db=-31, dc_range_db=10, dc_hold=1000; std::string bundle,name="gna-denoise",capture,source="gna_mic",desc="GNA denoised microphone",fin,fout; int rate=48000,threads=0; double latency=320; bool file=false, agc_on=false; double agc_t=-30, agc_m=15, dry=-100, air=-100, lows_db=0, drv_rt=0, drv_over=1.0, dcl_db=0, pre_db=0;
   for(int i=1;i<argc;i++){ std::string a=argv[i]; auto nx=[&]{ if(i+1>=argc){ fprintf(stderr,"missing value for %s\n",a.c_str()); exit(1);} return std::string(argv[++i]); };
     if(a=="--bundle") bundle=nx(); else if(a=="--rate") rate=atoi(nx().c_str()); else if(a=="--threads") threads=atoi(nx().c_str()); else if(a=="--name") name=nx();
-    else if(a=="--capture") capture=nx(); else if(a=="--source") source=nx(); else if(a=="--description") desc=nx(); else if(a=="--latency-ms") latency=atof(nx().c_str()); else if(a=="--agc-target-db") agc_t=atof(nx().c_str()); else if(a=="--max-gain-db") agc_m=atof(nx().c_str()); else if(a=="--dry-db") dry=atof(nx().c_str()); else if(a=="--air-db") air=atof(nx().c_str()); else if(a=="--low-shelf-db") lows_db=atof(nx().c_str()); else if(a=="--dereverb") drv_rt=atof(nx().c_str()); else if(a=="--dereverb-over") drv_over=atof(nx().c_str()); else if(a=="--rt"){ g_rt=true; g_rt_prio=atoi(nx().c_str()); } else if(a=="--pre-agc"){ pre_db=atof(nx().c_str()); } else if(a=="--declick"){ dcl_db=atof(nx().c_str()); } else if(a=="--agc") agc_on=true; else if(a=="--file"){ file=true; fin=nx(); fout=nx(); }
+    else if(a=="--capture") capture=nx(); else if(a=="--source") source=nx(); else if(a=="--description") desc=nx(); else if(a=="--latency-ms") latency=atof(nx().c_str()); else if(a=="--agc-target-db") agc_t=atof(nx().c_str()); else if(a=="--max-gain-db") agc_m=atof(nx().c_str()); else if(a=="--dry-db") dry=atof(nx().c_str()); else if(a=="--air-db") air=atof(nx().c_str()); else if(a=="--low-shelf-db") lows_db=atof(nx().c_str()); else if(a=="--dereverb") drv_rt=atof(nx().c_str()); else if(a=="--dereverb-over") drv_over=atof(nx().c_str()); else if(a=="--rt"){ g_rt=true; g_rt_prio=atoi(nx().c_str()); } else if(a=="--pre-max-db") pre_max_db=atof(nx().c_str()); else if(a=="--dist-comp"){ std::string v=nx(); dc_bass=atof(v.c_str()); size_t c=v.find(','); dc_treb=c==std::string::npos?0:atof(v.c_str()+c+1); } else if(a=="--dist-ref") dc_ref_db=atof(nx().c_str()); else if(a=="--dist-range") dc_range_db=atof(nx().c_str()); else if(a=="--dist-hold-ms") dc_hold=atof(nx().c_str()); else if(a=="--pre-agc"){ pre_db=atof(nx().c_str()); } else if(a=="--declick"){ dcl_db=atof(nx().c_str()); } else if(a=="--agc") agc_on=true; else if(a=="--file"){ file=true; fin=nx(); fout=nx(); }
     else { fprintf(stderr,"unknown option %s\n",a.c_str()); return 1; } }
   if(bundle.empty()||rate<16000||rate%16000){ fprintf(stderr,"usage: nsfilter --bundle DIR --capture NODE --source NAME [--description TEXT] [--rate N*16000] [--threads N] [--latency-ms MS] | --file in.f32 out.f32\n"); return 1; }
   int R=rate/16000; size_t prefill=(size_t)(latency*1e-3*rate);
   if(file){ // offline: synchronous, big output ring, no prefill
-    auto b=rdfile(fin); size_t n=b.size()/4; const float* x=(const float*)b.data(); Pipeline pl(R,(n/R+4*FRAME_SAMPLES)*R+(1<<16)); pl.dry_db=dry; if(pre_db<0){ pl.pre_on=true; pl.pre_target=pre_db; } if(dcl_db>0){ pl.dcl.on=true; pl.dcl.thr_db=dcl_db; } pl.air_db=air; pl.low_db=lows_db; if(drv_rt>0) pl.drv.init(drv_rt,drv_over,-15,40); pl.setup_restore(0,rate); pl.agc=agc_on; pl.agc_target_db=agc_t; pl.agc_max_db=agc_m; if(!pl.eng.open(bundle,threads)) return 2;
+    auto b=rdfile(fin); size_t n=b.size()/4; const float* x=(const float*)b.data(); Pipeline pl(R,(n/R+4*FRAME_SAMPLES)*R+(1<<16)); pl.dry_db=dry; pl.dc_b=dc_bass; pl.dc_t=dc_treb; pl.dc_ref=dc_ref_db; pl.dc_range=dc_range_db; pl.dc_hold_ms=dc_hold; if(pre_db<0){ pl.pre_on=true; pl.pre_target=pre_db; pl.pre_max=pre_max_db; } if(dcl_db>0){ pl.dcl.on=true; pl.dcl.thr_db=dcl_db; } pl.air_db=air; pl.low_db=lows_db; if(drv_rt>0) pl.drv.init(drv_rt,drv_over,-15,40); pl.setup_restore(0,rate); pl.agc=agc_on; pl.agc_target_db=agc_t; pl.agc_max_db=agc_m; if(!pl.eng.open(bundle,threads)) return 2;
     std::vector<float> y(n); const size_t CH=1024; std::vector<float> o(CH); size_t produced=0; std::vector<float> all; std::vector<double> ft;
     for(size_t i=0;i+CH<=n;i+=CH){ pl.block(x+i,o.data(),CH); all.insert(all.end(),o.begin(),o.end()); while(pl.step()) ft.push_back(pl.last_ms); }
     // flush the output produced by the last frames (the zeros returned meanwhile are removed by the delay alignment below)
@@ -203,7 +222,7 @@ int main(int argc,char** argv){
     FILE* f=fopen(fout.c_str(),"wb"); fwrite(all.data(),4,all.size(),f); fclose(f); std::sort(ft.begin(),ft.end());
     printf("offline: %zu in, %zu out samples, %zu frames, median frame %.1f ms, underruns(expected during warmup) %ld\n",n,all.size(),ft.size(),ft.empty()?0.0:ft[ft.size()/2],pl.underruns.load()); return 0; }
 
-  pw_init(&argc,&argv); rt_thread_nice(); Pipeline pl(R,(size_t)rate*2); pl.dry_db=dry; if(pre_db<0){ pl.pre_on=true; pl.pre_target=pre_db; } if(dcl_db>0){ pl.dcl.on=true; pl.dcl.thr_db=dcl_db; } pl.air_db=air; pl.low_db=lows_db; if(drv_rt>0) pl.drv.init(drv_rt,drv_over,-15,40); pl.setup_restore(prefill,rate); pl.prefill_n=prefill; pl.agc=agc_on; pl.agc_target_db=agc_t; pl.agc_max_db=agc_m; if(!pl.eng.open(bundle,threads)) return 2;
+  pw_init(&argc,&argv); rt_thread_nice(); Pipeline pl(R,(size_t)rate*2); pl.dry_db=dry; pl.dc_b=dc_bass; pl.dc_t=dc_treb; pl.dc_ref=dc_ref_db; pl.dc_range=dc_range_db; pl.dc_hold_ms=dc_hold; if(pre_db<0){ pl.pre_on=true; pl.pre_target=pre_db; pl.pre_max=pre_max_db; } if(dcl_db>0){ pl.dcl.on=true; pl.dcl.thr_db=dcl_db; } pl.air_db=air; pl.low_db=lows_db; if(drv_rt>0) pl.drv.init(drv_rt,drv_over,-15,40); pl.setup_restore(prefill,rate); pl.prefill_n=prefill; pl.agc=agc_on; pl.agc_target_db=agc_t; pl.agc_max_db=agc_m; if(!pl.eng.open(bundle,threads)) return 2;
   { std::vector<float> z(FRAME_SAMPLES,0.f),y(FRAME_SAMPLES); pl.eng.process(z.data(),y.data()); pl.eng.reset_state(); } // warm-up
   { std::vector<float> zeros(prefill,0.f); pl.rout.push(zeros.data(),zeros.size()); }
   App app{}; app.pl=&pl; app.loop=pw_main_loop_new(nullptr);
@@ -220,5 +239,5 @@ int main(int argc,char** argv){
   if(pw_stream_connect(app.cap,PW_DIRECTION_INPUT,PW_ID_ANY,(pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT|PW_STREAM_FLAG_MAP_BUFFERS|PW_STREAM_FLAG_RT_PROCESS),params,1)<0){ fprintf(stderr,"cannot connect the capture stream\n"); return 3; }
   if(pw_stream_connect(app.play,PW_DIRECTION_OUTPUT,PW_ID_ANY,(pw_stream_flags)(PW_STREAM_FLAG_MAP_BUFFERS|PW_STREAM_FLAG_RT_PROCESS),params,1)<0){ fprintf(stderr,"cannot connect the playback stream\n"); return 3; }
   pl.start(); printf("nsfilter: %s -> virtual microphone '%s' at %d Hz, latency cushion %.0f ms\n",capture.empty()?"default source":capture.c_str(),source.c_str(),rate,latency); fflush(stdout);
-  std::thread rep([&]{ long lu=0; while(pl.run){ for(int i=0;i<100&&pl.run;i++) std::this_thread::sleep_for(std::chrono::milliseconds(100)); static long lm=0; long m=pl.air_miss; if(m!=lm){ fprintf(stderr,"nsfilter: air alignment lost for %ld samples\n",m-lm); lm=m; } long u=pl.underruns; if(u!=lu){ fprintf(stderr,"nsfilter: underruns %ld overruns %ld last frame %.1f ms\n",u,pl.overruns.load(),pl.last_ms.load()); lu=u; } } });
+  std::thread rep([&]{ long lu=0; while(pl.run){ for(int i=0;i<100&&pl.run;i++) std::this_thread::sleep_for(std::chrono::milliseconds(100)); static int tick=0; if(++tick%6==0){ double t0s=now_ms(); fprintf(stderr,"nsfilter: stat rout=%.0f ms rin=%.0f ms frames=%ld underruns=%ld overruns=%ld distT=%.2f frame=%.0f ms servo=%+.0f ppm drops out=%ld in=%ld cpu=%.0f gna=%.0f ms\n",pl.rout.size()*1000.0/rate,pl.rin.size()*1000.0/16000/ (double)1,pl.frames.load(),pl.underruns.load(),pl.overruns.load(),pl.dc_ts,pl.last_ms.load(),(double)pl.sv_ppm.load(),pl.backlog_drops.load(),pl.in_drops.load(),pl.eng.c_ms,pl.eng.g_ms);  (void)t0s; } static long lm=0; long m=pl.air_miss; if(m!=lm){ fprintf(stderr,"nsfilter: air alignment lost for %ld samples\n",m-lm); lm=m; } long u=pl.underruns; if(u!=lu){ fprintf(stderr,"nsfilter: underruns %ld overruns %ld last frame %.1f ms\n",u,pl.overruns.load(),pl.last_ms.load()); lu=u; } } });
   pw_main_loop_run(app.loop); pl.stop(); rep.join(); pw_stream_destroy(app.cap); pw_stream_destroy(app.play); pw_main_loop_destroy(app.loop); pw_deinit(); return 0; }
