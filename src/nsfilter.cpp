@@ -128,7 +128,7 @@ struct Pipeline {
   // input leveller (before the model): slow gain towards a target frame RMS so that stepping away from the microphone changes the level less
   double pre_target=0, pre_max=15, pre_floor=-58; bool pre_on=false; double pgain=1.0; std::atomic<float> pgain_a{1.f};
   // restore stage: the model works at 16 kHz and thins the lows, so the band above 8 kHz comes back from the aligned input (gated by the denoised signal) and the lows get a shelf
-  double air_db=-100, low_db=0, low_hz=250; Biquad hp1,hp2,lows; std::vector<float> dryr; std::atomic<size_t> wsamp{0}; size_t rsamp=0, adelay=0; double aenv=0;
+  double air_db=-100, low_db=0, low_hz=250; Biquad hp1,hp2,lows; std::vector<float> dryr; std::atomic<size_t> wsamp{0}, rsamp{0}; size_t adelay=0; double aenv=0;
   std::atomic<double> last_pull_ms{0}; size_t prefill_n=0; bool idle=false;
   void setup_restore(size_t prefill,int rate){ if(air_db>-90){ adelay=prefill+(size_t)640*R+(size_t)2*(32*R)*1+(drv.on?(size_t)(Dereverb::NF-Dereverb::HOP)*R:0); dryr.assign(1<<17,0.f); hp1.highpass(rate,8000,0.541); hp2.highpass(rate,8000,1.307); } if(low_db!=0) lows.lowshelf(rate,low_hz,low_db); }
   Pipeline(int r,size_t out_cap):R(r),dec(r),itp(r),rin(1<<17),rout(out_cap),scratch(16384){}
@@ -142,13 +142,13 @@ struct Pipeline {
     last_pull_ms.store(now_ms(),std::memory_order_relaxed);
     size_t got=rout.pop(out,n); if(got<n){ memset(out+got,0,(n-got)*4); underruns++; }
     if(low_db!=0) for(size_t i=0;i<n;i++) out[i]=lows.run(out[i]);
-    if(air_db>-90){ const float g=(float)pow(10.0,air_db/20); const double aa=1-exp(-1.0/(0.005*16000*R)), ar=1-exp(-1.0/(0.08*16000*R)); const size_t w=wsamp.load(std::memory_order_acquire), msk=dryr.size()-1;
-      for(size_t i=0;i<n;i++){ size_t k=rsamp+std::min(i,got); float d=0; if(k>=adelay && k-adelay<w && w-(k-adelay)<dryr.size()) d=dryr[(k-adelay)&msk]*pgain_a.load(std::memory_order_relaxed);
+    if(air_db>-90){ const float g=(float)pow(10.0,air_db/20); const double aa=1-exp(-1.0/(0.005*16000*R)), ar=1-exp(-1.0/(0.08*16000*R)); const size_t w=wsamp.load(std::memory_order_acquire), rs=rsamp.load(std::memory_order_relaxed), msk=dryr.size()-1;
+      for(size_t i=0;i<n;i++){ size_t k=rs+std::min(i,got); float d=0; if(k>=adelay && k-adelay<w && w-(k-adelay)<dryr.size()) d=dryr[(k-adelay)&msk]*pgain_a.load(std::memory_order_relaxed);
         double a=fabs(out[i]); aenv+=(a-aenv)*(a>aenv?aa:ar); float gate=(float)std::min(1.0,aenv/0.004); out[i]+=g*gate*d; } }
-    rsamp+=got; } // only really consumed samples advance the alignment, an underrun must not shift the air band
+    rsamp.store(rsamp.load(std::memory_order_relaxed)+got,std::memory_order_relaxed); } // only really consumed samples advance the alignment, an underrun must not shift the air band
   void block(const float* in,float* out,size_t n){ push_in(in,n); pull_out(out,n); } // offline test
   // worker thread: nobody reads the output -> drop input, reset state and re-arm the cushion, so the next listener starts cleanly
-  void go_idle(){ float t[4096]; while(rin.pop(t,4096)); if(!idle){ idle=true; while(rout.pop(t,4096)); std::vector<float> z(prefill_n,0.f); rout.push(z.data(),z.size()); eng.reset_state(); gain=1.0; rsamp=wsamp.load(); aenv=0; } }
+  void go_idle(){ float t[4096]; while(rin.pop(t,4096)); rsamp.store(wsamp.load(std::memory_order_acquire),std::memory_order_relaxed); /* idle: keep the output counter on the input counter, so the first listener after a long sleep starts aligned */ if(!idle){ idle=true; while(rout.pop(t,4096)); std::vector<float> z(prefill_n,0.f); rout.push(z.data(),z.size()); eng.reset_state(); gain=1.0; aenv=0; } }
   // slow makeup gain towards a target RMS on frames that contain speech-level signal; soft limiter at the end
   void apply_agc(float* y){
     double e=0; for(int i=0;i<FRAME_SAMPLES;i++) e+=(double)y[i]*y[i]; double rms_db=10*log10(e/FRAME_SAMPLES+1e-12);
