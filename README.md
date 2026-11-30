@@ -1,7 +1,7 @@
 # nsport
 
 Port of the Intel noise-suppression-poconetlike-0001 convolution layers to an Intel GNA 3.5 accelerator
-(Arrow Lake, kernel driver `gna` + libgna from @GNA35@).
+(Arrow Lake, kernel driver `gna` + libgna from the `gna35` repository, expected next to this one or via `GNA35=`).
 
 ## Layout
 - `src/` - C++: `gnahost` (C API over Gna2 for Python), probes `gna_conv`, `gna_bench`, `gna_chain`, `gna_conv_act`
@@ -19,6 +19,16 @@ python3 scripts/fetch_speech.py       # data/speech/s_*.f32       (needs ffmpeg)
 scripts/build_libgna_act.sh           # build/libgna-act (libgna + activation-segments patch)
 ln -sf ../data/model/m.xml work/m.xml; ln -sf ../data/model/m.bin work/m.bin; ln -sf ../build/gna_conv_act work/gna_conv_act
 ```
+
+## Install as a user service (PipeWire microphones)
+```
+scripts/install.sh      # renders systemd units, PipeWire chains and env files from the templates (@NSPORT@, @HOME@, @SCARLETT_SERIAL@)
+systemctl --user daemon-reload && systemctl --user restart pipewire
+systemctl --user enable --now gna-mic@scarlett gna-mic@headset gna-mic@laptop speech-volume-sync nsport-health.timer
+```
+`install.sh` autodetects the Focusrite serial (`SCARLETT_SERIAL=...` to force it); edit `CAPTURE` in `~/.config/nsport/*.env` for other microphones.
+The RNNoise LADSPA plugin path in the Scarlett chain is `~/.local/lib/ladspa/librnnoise_ladspa.so` (the node is bypassed by default).
+Dry run into a scratch directory: `DEST_SYSTEMD=/tmp/x/sd DEST_PW=/tmp/x/pw DEST_ENV=/tmp/x/env scripts/install.sh`.
 
 ## C++ runtime (no Python at run time)
 ```
