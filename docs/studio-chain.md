@@ -60,7 +60,9 @@ limiter; the missing top end comes from `--bwe`. Live tuning without a restart:
 
 On the development laptop the MMIO RAPL long-term limit (`/sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw`)
 was found at 3 W while the MSR view showed 200 W; all cores sat near 0.4 GHz under load (a 10 M iteration Python loop took
-3.95 s instead of 0.31 s) and the real-time chain broke. TLP was ruled out (its profile has no RAPL settings, it only sets EPP, boost,
-ASPM, Wi-Fi); the writer is unknown (firmware/EC or thermald). `scripts/rapl-pl1-guard.sh` with the timer in `systemd/` restores 45 W
-on AC when the limit is below 28 W; on battery the TLP power profile stays in charge and only a limit below 12 W is lifted to 15 W.
-Every correction is logged (`journalctl -t rapl-pl1-guard`).
+3.95 s instead of 0.31 s) and the real-time chain broke. TLP was ruled out (its profile has no RAPL settings, it only sets EPP,
+boost, ASPM, Wi-Fi). The writer is `thermald --adaptive`: it applies the firmware's DPTF tables (HONOR, `target:\_SB_.IETM.SEN1`
+skin temperature trips with PL1 rows from 3 W up to 85 W, selected by OEM conditions). A test with heavy load showed PL1 falling from 85 to
+30 W within seconds and coming back later. Without `--adaptive` thermald leaves the MMIO limit alone (it stayed at 85 W under the same load)
+and only lowers the MSR limit gradually when the package gets hot (45 -> 41 W at 99 C). `systemd/thermald-no-adaptive.conf` is the
+drop-in for `/etc/systemd/system/thermald.service.d/`. TLP keeps handling the power source (battery: EPP power, no boost).
