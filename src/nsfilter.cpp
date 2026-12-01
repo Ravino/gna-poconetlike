@@ -200,7 +200,8 @@ struct BwePath {
 // ---------- denoising pipeline: graph-rate samples in -> graph-rate samples out
 struct Pipeline {
   int R; HybridEngine eng; Decimator dec; Interpolator itp; Ring rin, rout; std::atomic<bool> run{true}; std::thread th;
-  std::atomic<long> underruns{0}, overruns{0}, frames{0}, air_miss{0}; std::atomic<double> last_ms{0}; std::vector<float> scratch;
+  // in_skip: graph-rate input samples dropped from the model path while catching up; the raw copy for the air band must skip them too
+  std::atomic<long> underruns{0}, overruns{0}, frames{0}, air_miss{0}, in_skip{0}; std::atomic<double> last_ms{0}; std::vector<float> scratch;
   double agc_target_db=-30, agc_max_db=15; bool agc=false; double gain=1.0; std::atomic<long> skipped{0}; double dry_db=-100; float dry_tail[640]={0}; Dereverb drv; Declick dcl; VadGate vad; BwePath bwe; int bwe_extra=0;
   // input leveller (before the model): slow gain towards a target frame RMS so that stepping away from the microphone changes the level less
   double pre_target=0, pre_max=15, pre_floor=-58; bool pre_on=false; double pgain=1.0; std::atomic<float> pgain_a{1.f};
@@ -232,9 +233,9 @@ struct Pipeline {
     if(want<n) out[n-1]=out[n-2]; // servo: repeat one sample, the queue grows by one
     if(sv_extra>0){ float d; got+=rout.pop(&d,1); } // servo: skip one sample, the queue shrinks by one
     if(low_db!=0) for(size_t i=0;i<n;i++) out[i]=lows.run(out[i]);
-    if(air_db>-90){ const float g=(float)pow(10.0,air_db/20); const double aa=1-exp(-1.0/(0.005*16000*R)), ar=1-exp(-1.0/(0.08*16000*R)); const size_t w=wsamp.load(std::memory_order_acquire), rs=rsamp.load(std::memory_order_relaxed), msk=dryr.size()-1;
+    if(air_db>-90){ const float g=(float)pow(10.0,air_db/20); const double aa=1-exp(-1.0/(0.005*16000*R)), ar=1-exp(-1.0/(0.08*16000*R)); const size_t w=wsamp.load(std::memory_order_acquire), rs=rsamp.load(std::memory_order_relaxed), msk=dryr.size()-1; const long sk=in_skip.load(std::memory_order_relaxed);
       long miss=0;
-      for(size_t i=0;i<n;i++){ size_t k=rs+std::min(i,got); float d=0; if(k>=adelay && !(k-adelay<w && w-(k-adelay)<dryr.size())) miss++; if(k>=adelay && k-adelay<w && w-(k-adelay)<dryr.size()) d=dryr[(k-adelay)&msk]*pgain_a.load(std::memory_order_relaxed);
+      for(size_t i=0;i<n;i++){ long kk=(long)(rs+std::min(i,got))+sk-(long)adelay; float d=0; const bool ok=kk>=0 && (size_t)kk<w && w-(size_t)kk<dryr.size(); if(kk>=0 && !ok) miss++; if(ok) d=dryr[(size_t)kk&msk]*pgain_a.load(std::memory_order_relaxed);
         double a=fabs(out[i]); aenv+=(a-aenv)*(a>aenv?aa:ar); float gate=(float)std::min(1.0,aenv/0.004); out[i]+=g*gate*d; }
       if(miss) air_miss+=miss; }
     if(dc_b!=0||dc_t!=0){ float t=dc_tgt.load(std::memory_order_relaxed); if(fabsf(t-(float)dc_last)>0.01f){ dc_lo.lowshelf(16000.0*R,150,t*dc_b); dc_hi.highshelf(16000.0*R,3000,t*dc_t); dc_last=t; } for(size_t i=0;i<n;i++) out[i]=dc_hi.run(dc_lo.run(out[i])); }
@@ -251,7 +252,7 @@ struct Pipeline {
   // worker side: process one frame if enough input is queued
   bool step(){
     if(rin.size()<(size_t)FRAME_SAMPLES) return false; float x[FRAME_SAMPLES], y[FRAME_SAMPLES];
-    if(rin.size()>(size_t)(4*FRAME_SAMPLES)){ size_t extra=rin.size()-(size_t)(2*FRAME_SAMPLES); float tmp[FRAME_SAMPLES]; while(extra>=(size_t)FRAME_SAMPLES){ rin.pop(tmp,FRAME_SAMPLES); extra-=FRAME_SAMPLES; } in_drops++; } // catching up after a stall
+    if(rin.size()>(size_t)(4*FRAME_SAMPLES)){ size_t extra=rin.size()-(size_t)(2*FRAME_SAMPLES); float tmp[FRAME_SAMPLES]; while(extra>=(size_t)FRAME_SAMPLES){ rin.pop(tmp,FRAME_SAMPLES); extra-=FRAME_SAMPLES; in_skip+=(long)FRAME_SAMPLES*R; } in_drops++; } // catching up after a stall
     rin.pop(x,FRAME_SAMPLES);
     float mx=0; for(int i=0;i<FRAME_SAMPLES;i++) mx=std::max(mx,fabsf(x[i])); if(vad.on) vad.run(x);
     if(dc_b!=0||dc_t!=0){ double e=0; for(int i=0;i<FRAME_SAMPLES;i++){ float v=dc_hp.run(x[i]); e+=(double)v*v; } double rdb=10*log10(e/FRAME_SAMPLES+1e-12); dc_lv=std::max(rdb,dc_lv-0.2); if(rdb>-50) dc_quiet=0; else if(dc_quiet<1000) dc_quiet++; double tt=dc_quiet*FRAME_MS>dc_hold_ms?0.0:std::min(1.0,std::max(0.0,(dc_ref-dc_lv)/dc_range)); dc_ts+=(tt-dc_ts)*(tt<dc_ts?0.5:0.1); dc_tgt.store((float)dc_ts,std::memory_order_relaxed); }
