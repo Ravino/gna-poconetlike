@@ -1,7 +1,9 @@
+# usage: train_bwe_v2.py STEPS [full-band.wav ...]   (default data/bwe/*.wav)
 # GNA-friendly high-band student (v2): centered convs (symmetric padding), strides instead of dilation, nearest upsample, no recurrent layers.
 # Input: voice low-passed at 7 kHz at 16 kHz sampling. Output: the 8..16 kHz band as an inverted base-band signal at 16 kHz (hb32[::2], alias-free because the band is 8..16 kHz).
-import sys, time, glob, numpy as np, torch, torch.nn as nn, torch.nn.functional as F, soundfile as sf, torchaudio.functional as aF
+import os, sys, time, glob, numpy as np, torch, torch.nn as nn, torch.nn.functional as F, soundfile as sf, torchaudio.functional as aF
 from scipy import signal
+ROOT=os.environ.get('NSPORT',os.path.join(os.path.dirname(os.path.abspath(__file__)),'..'))
 torch.manual_seed(0); np.random.seed(0)
 SR32=32000; dev='cuda'
 def load(p):
@@ -21,7 +23,7 @@ class Net(nn.Module):
         m=a(s.sc(e0))+F.interpolate(a(s.pc(h)),scale_factor=8,mode='nearest')
         return s.out(m)
 if __name__=='__main__':
-    srcs=['@NSPORT@/data/scarlett/call_gna.wav','@NSPORT@/data/scarlett/B_studio_gna_092135.wav','@NSPORT@/data/scarlett/b7_gna.wav','@NSPORT@/data/scarlett/cd_gna.wav']+sorted(glob.glob('@NSPORT@/data/lab/tap/gna_*.wav'))
+    srcs=sys.argv[2:] or sorted(glob.glob(os.path.join(ROOT,'data','bwe','*.wav')))   # full-band recordings of the speaker (denoised)
     segs=[]; total=0
     for p in srcs:
         try: y=load(p)
