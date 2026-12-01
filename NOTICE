@@ -15,7 +15,10 @@ Third-party material
    Mini LibriSpeech dev-clean-2 (https://www.openslr.org/31), CC BY 4.0. `scripts/fetch_speech.py` downloads
    a few utterances for measurements. They are not included here.
 
-3. The GNA library and driver come from https://github.com/Ravino/gna (LGPL-2.1-or-later and GPL-2.0).
+3. Voice activity model Silero VAD, MIT licence, https://github.com/snakers4/silero-vad. It is not part of this repository,
+   `scripts/fetch_vad.sh` downloads it.
+
+4. The GNA library and driver come from https://github.com/Ravino/gna (LGPL-2.1-or-later and GPL-2.0).
 
 "Intel" and "Gaussian & Neural Accelerator" are used only to describe the hardware and the model.
 Other names and brands may be claimed as the property of others.
