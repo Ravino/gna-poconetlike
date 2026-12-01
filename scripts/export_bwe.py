@@ -1,4 +1,4 @@
-# usage: export_bwe.py net.pt out_dir   -> out_dir/bwe.txt (layer table) + out_dir/bwe.bin (int16 weights, float scales, float biases) and a fake-quant accuracy report
+# usage: export_bwe.py net.pt out_dir calibration.wav   -> out_dir/bwe.txt (layer table) + out_dir/bwe.bin (int16 weights, float scales, float biases) and a fake-quant accuracy report
 import sys, os, struct, numpy as np, torch, soundfile as sf, torchaudio.functional as aF, torch.nn.functional as F
 from scipy import signal
 from train_bwe_v2 import Net
@@ -9,7 +9,7 @@ def lp16(p,sec=None):
     y,sr=sf.read(p,dtype='float32',frames=int(sec*48000) if sec else -1); y=y if y.ndim==1 else y.mean(1); y=aF.resample(torch.from_numpy(y),sr,16000).numpy()
     return y
 sig=[lp16('test/hs_in_16k.wav')]
-y=lp16('@NSPORT@/data/scarlett/call_gna.wav',600); sos=signal.butter(8,7000,btype='low',fs=16000*1.0001,output='sos') if False else None
+y=lp16(sys.argv[3],600)   # full-band calibration recording (denoised speech)
 sig.append(y)
 def run(x, hook=None):
     a=lambda t: F.leaky_relu(t,0.2)
