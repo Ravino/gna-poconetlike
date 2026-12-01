@@ -42,12 +42,28 @@ The trained weights are derived from a private voice recording and are not publi
 
 ## Studio chains
 
-`pipewire/70-scarlett-input1-studio.conf`: HPF 80 Hz, chest peak +6.5 dB at 120 Hz, mud cut -3 dB at 300 Hz, presence -0.5 dB,
-air shelf +2.5 dB at 11 kHz, de-esser (compressor with a 5-9 kHz sidechain), valve 0.30, compressor 2.4:1, limiter 0.85.
+`pipewire/70-scarlett-input1-studio.conf`: HPF 80 Hz, chest peak +4 dB at 120 Hz, mud cut -3.5 dB at 300 Hz, presence +4 dB at 3.8 kHz (Q 1.2),
+top shelf +2 dB at 4.5 kHz, de-esser (compressor with a 5-9 kHz sidechain), valve 0.38, compressor 4:1 (threshold 0.06, makeup 12), limiter 0.85.
 `pipewire/71-studio-headset.conf`: HPF 80 Hz, chest +13 dB, mud -3 dB, de-esser (3.5-7 kHz), valve 0.30, compressor 2.4:1,
 limiter; the missing top end comes from `--bwe`. Live tuning without a restart:
 `[NODE=studio_headset_capture] pipewire/lab/lab-set.sh name:Control value` and `pipewire/lab/lab-preset.sh NAME`.
 `pipewire/73-studio-monitor.conf` is a mono loopback of the studio source into the headphones.
+
+## Reference match (2026-12-01)
+
+The Scarlett chain was tuned against a reference voice recording: 1/3-octave levels relative to 0.5-2 kHz match within 3 dB from 125 Hz to
+12 kHz (8-12 kHz: -12.4 dB against -13.5 dB, 12-16 kHz: -19.2 dB against -19.6 dB). Method: the repeated phrase was recorded, the studio chain
+was emulated offline with the same LSP/swh plugins through ffmpeg (it reproduced the live output within 1 dB) and the EQ was fitted by coordinate
+descent against the reference spectrum. Findings that mattered:
+
+- The air band (raw above 8 kHz) was lost whenever the model path dropped input frames while catching up (the output and the raw copy drifted apart,
+  `air alignment lost`); nsfilter now counts the dropped samples (`in_skip`) and keeps the alignment.
+- Noise in the pauses came from the studio compressor makeup lifting the residue of the VAD gate; the gate depth is -45 dB and `--vad-open-thr 0.5` ignores short
+  low-probability noises. Pause floor: -105 dBFS median.
+- Input level: at the maximum of the interface gain the input clips (up to 13 % of the samples), which sounds like crackle; the usable position gives about
+  -21 dBFS speech RMS with peaks near -4.5 dBFS. Higher input level also makes the model remove more noise.
+- Speech level of the reference (-10.7 dBFS RMS, crest 10.7 dB) cannot be matched by the chain without lifting the noise between words (+12-15 dB); the compressor
+  makeup (12) raises speech by about 4.6 dB, the limiter ceiling stays at 0.85.
 
 ## Diagnostics and data
 
