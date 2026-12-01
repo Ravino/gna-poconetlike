@@ -1,0 +1,8 @@
+[Unit]
+Description=Check the CPU package power limit every 10 s
+[Timer]
+OnBootSec=3
+OnUnitActiveSec=10
+AccuracySec=1s
+[Install]
+WantedBy=timers.target
