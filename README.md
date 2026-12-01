@@ -120,7 +120,7 @@ compressor, air shelf 10 kHz +3.5 dB, limiter; `--rt 10` on all microphones. The
 `scripts/gen_studio_chains.sh` (the headset chain adds extra bass and presence and a parallel compressor). Tried and rejected
 (no measurable gain): harmonic exciter, bass-band compressor, stronger leveller, sidechain-keyed gate, multiband.
 
-See `docs/studio-chain.md` for the current studio chains, the live tuning tools in `pipewire/lab/` and the power limit guard.
+See `docs/studio-chain.md` for the current studio chains, the live tuning tools in `pipewire/lab/` and the thermald setting that keeps the CPU power limit sane.
 
 ## Health log
 
