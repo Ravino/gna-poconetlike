@@ -103,6 +103,13 @@ the processing stages below (all measured on real recordings and chosen by liste
   8 kHz is gated out.
 - Keyboard clicks `--declick DB` and an input leveller `--pre-agc TARGET_DB` are implemented and tested but off in the final
   preset (words came out ragged). `--agc` and `--dry-db N` are off by default and unused.
+- Voice activity gate `--vad models/silero_vad.onnx [--vad-thr T --vad-open-thr H --vad-hang-ms MS --vad-depth-db DB]`: Silero VAD
+  (`scripts/fetch_vad.sh`, OpenVINO on the CPU) decides on the raw input; the denoised output is attenuated while nobody speaks.
+  The gate opens before a word starts (the output is delayed by the model latency) and holds `--vad-hang-ms` after it. Measured:
+  pauses -72 -> -98 dBFS with no loss of speech energy. `--vad-open-thr` adds a hysteresis against chair squeaks and clicks.
+- High-band student `--bwe DIR [--bwe-gain G --bwe-clip C]`: a small convolution network on the GNA that regenerates 8-16 kHz for
+  microphones without a top end (headset). The trained weights are not published, see `docs/studio-chain.md` for the model,
+  the training and the export.
 
 ## Studio presets
 
@@ -112,6 +119,8 @@ presets in daily use. Scarlett chain: high-pass 80 Hz, RNNoise node (bypassed), 
 compressor, air shelf 10 kHz +3.5 dB, limiter; `--rt 10` on all microphones. The headset and laptop chains are generated from it by
 `scripts/gen_studio_chains.sh` (the headset chain adds extra bass and presence and a parallel compressor). Tried and rejected
 (no measurable gain): harmonic exciter, bass-band compressor, stronger leveller, sidechain-keyed gate, multiband.
+
+See `docs/studio-chain.md` for the current studio chains, the live tuning tools in `pipewire/lab/` and the power limit guard.
 
 ## Health log
 
